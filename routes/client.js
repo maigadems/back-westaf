@@ -3,7 +3,7 @@ import { one } from '../config/db.js';
 import { ah, badRequest, notFound } from '../lib/http.js';
 import { isValidDate, minutesUntil } from '../lib/time.js';
 import { requireClient } from '../middleware/auth.js';
-import { assertSlotAvailable, getDaySlots, getDaysSummary } from '../services/availabilityService.js';
+import { getDaySlots, getDaysSummary } from '../services/availabilityService.js';
 import { getInt } from '../services/settingsService.js';
 import { getInvoice, listInvoices, sendInvoice } from '../services/invoiceService.js';
 import { invoiceFilename, renderInvoicePdf } from '../services/invoicePdf.js';
@@ -23,7 +23,7 @@ const withRules = async (r) => {
     !['en_cours', 'terminee', 'absent'].includes(r.session_status) && minutesUntil(r.start_at) >= limit;
   out.reschedule_limit_minutes = limit;
   out.can_pay_balance = r.statut === 'confirmee' && r.solde > 0 && r.payment_status !== 'en_attente_validation';
-  out.can_resume_payment = r.statut === 'en_attente';
+  out.can_resume_payment = false; // pas de délai de paiement : seules les réservations payées comptent
   out.invoice_id = (await one('SELECT id FROM invoices WHERE reservation_id = ?', [r.id]))?.id ?? null;
   // Commande (mixage, mastering) : on ne règle que l'étape demandée par le studio
   const order = await orderInfo(r);
@@ -45,7 +45,7 @@ router.get('/reservations/:id', ah(async (req, res) => {
   res.json({ reservation: await withRules(r) });
 }));
 
-// Nouvelle réservation : créneau bloqué, puis redirection vers PayTech
+// Nouvelle réservation : redirection vers PayTech ; elle n'est validée (et le créneau attribué) qu'au paiement
 router.post('/reservations', ah(async (req, res) => {
   const { reservation, amountNow } = await createBooking(req.user, req.body || {});
   try {
@@ -57,17 +57,10 @@ router.post('/reservations', ah(async (req, res) => {
   }
 }));
 
-// Reprendre un paiement interrompu (tant que le créneau est bloqué)
+// Pas de délai pour payer : une réservation non payée n'est pas validée, le client en refait une nouvelle
 router.post('/reservations/:id/resume-payment', ah(async (req, res) => {
-  const r = assertOwner(await getReservation(req.params.id), req.user);
-  if (r.statut !== 'en_attente') throw badRequest('Cette réservation n’attend pas de paiement');
-  // Le créneau n'est pas réservé tant que rien n'est payé : il a pu être pris entre-temps
-  if (r.start_at) await assertSlotAvailable(r.start_at, r.duree_heures || 1, { excludeReservationId: r.id });
-  // Même montant que la première tentative (acompte ou total)
-  const last = await one("SELECT amount FROM payments WHERE reservation_id = ? AND kind = 'initial' ORDER BY id DESC LIMIT 1", [r.id]);
-  const amount = last ? Number(last.amount) : r.montant_total;
-  const pay = await startPaytechPayment(r, 'initial', amount);
-  res.json({ redirectUrl: pay.redirectUrl });
+  assertOwner(await getReservation(req.params.id), req.user);
+  throw badRequest('Cette réservation n’a pas été payée et n’est donc pas validée. Faites une nouvelle réservation.');
 }));
 
 router.post('/reservations/:id/pay-balance', ah(async (req, res) => {

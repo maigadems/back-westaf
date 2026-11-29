@@ -89,6 +89,10 @@ export const handleIpn = async (b) => {
   }
   if (b.type_event === 'sale_canceled') {
     await q("UPDATE payments SET status = 'canceled' WHERE id = ? AND status = 'pending'", [payment.id]);
+    // Paiement abandonné : la réservation n'est pas validée
+    if (payment.kind === 'initial') {
+      await q("UPDATE reservations SET statut = 'expiree', hold_expires_at = NULL WHERE id = ? AND statut = 'en_attente'", [payment.reservation_id]);
+    }
     return { handled: 'canceled' };
   }
   if (b.type_event !== 'sale_complete') return { handled: 'ignored' };

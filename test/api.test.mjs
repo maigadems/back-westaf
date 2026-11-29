@@ -293,6 +293,13 @@ test('dates passées : jamais proposées ni réservables', async () => {
   assert.equal(slots.data.slots.length, 0);
   const r = await api('POST', '/client/reservations', { token: state.client, body: { service_id: svc.id, start: `${yesterday} 10:00`, hours: 1 } });
   assert.equal(r.status, 400);
+
+  // Paiement abandonné chez PayTech : réservation immédiatement non validée
+  const b = await api('POST', '/client/reservations', { token: state.client, body: { service_id: svc.id, start: `${futureDay(11)} 10:00`, hours: 1, payment_option: 'full' } });
+  assert.equal(b.status, 201, JSON.stringify(b.data));
+  await ipn(sent.paytech.at(-1), 'sale_canceled');
+  const [[c]] = await pool.query('SELECT statut FROM reservations WHERE id = ?', [b.data.reservation.id]);
+  assert.equal(c.statut, 'expiree');
 });
 
 test('report : libère l’ancien créneau, bloque le nouveau, limite des 2 h', async () => {
@@ -581,6 +588,14 @@ test('factures : émission, numérotation, cloisonnement', async () => {
   assert.ok([400, 409].includes(clash.status), 'créneau déjà payé par un autre client');
   const [[still]] = await pool.query('SELECT statut, montant_paye FROM reservations WHERE id = ?', [r.data.reservation.id]);
   assert.deepEqual(still, { statut: 'expiree', montant_paye: 0 }, 'réservation non payée close quand le créneau est payé par un autre');
+  // Suppression par l'admin : réservations non payées oui, réservation payée non
+  assert.equal((await api('DELETE', `/admin/reservations/${r.data.reservation.id}`, { token: state.admin })).status, 200);
+  const pend = await api('POST', '/admin/reservations', { token: state.admin, body: { service_id: state.studio.id, start: `${day} 15:00`, hours: 1, nom: 'Jamais payé', telephone: '77 000 11 24' } });
+  assert.equal(pend.data.reservation.statut, 'en_attente');
+  assert.equal((await api('DELETE', `/admin/reservations/${pend.data.reservation.id}`, { token: state.admin })).status, 200);
+  const [gone] = await pool.query('SELECT id FROM reservations WHERE id IN (?, ?)', [r.data.reservation.id, pend.data.reservation.id]);
+  assert.equal(gone.length, 0);
+  assert.equal((await api('DELETE', `/admin/reservations/${full.data.reservation.id}`, { token: state.admin })).status, 400, 'réservation payée non supprimable');
 });
 
 test('factures : téléchargement PDF (client, admin) et contrôle d’accès', async () => {

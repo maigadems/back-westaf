@@ -1,6 +1,6 @@
 // Administration : Jeuss (admin) et super administrateur. Accès complet, y compris finances.
 import { Router } from 'express';
-import { q, one, pool } from '../config/db.js';
+import { q, one, pool, tx } from '../config/db.js';
 import { config, paytechConfigured, smtpConfigured, whatsappConfigured } from '../config/env.js';
 import { ah, badRequest, bool, conflict, email as vEmail, forbidden, int, notFound, str } from '../lib/http.js';
 import { generatePassword, randomToken, sha256, validateNewPassword } from '../lib/password.js';
@@ -146,14 +146,18 @@ router.post('/reservations/:id/session-status', ah(async (req, res) => {
   res.json({ reservation: await setSessionStatus(await load(req.params.id), req.body?.status, req.user) });
 }));
 
-// Suppression réservée aux réservations annulées / expirées sans paiement encaissé
+// Suppression des réservations jamais payées (non payées, expirées, annulées) : aucun paiement encaissé
 router.delete('/reservations/:id', ah(async (req, res) => {
   const r = await load(req.params.id);
-  if (!['annulee', 'expiree'].includes(r.statut)) throw badRequest('Annulez d’abord la réservation (les réservations actives ne peuvent pas être supprimées)');
-  const [{ n }] = await q("SELECT COUNT(*) AS n FROM payments WHERE reservation_id = ? AND status = 'completed'", [r.id]);
-  if (Number(n) > 0) throw conflict('Cette réservation comporte un paiement encaissé : elle est conservée pour la comptabilité');
-  await q('DELETE FROM slot_locks WHERE reservation_id = ?', [r.id]);
-  await q('DELETE FROM reservations WHERE id = ?', [r.id]);
+  if (!['annulee', 'expiree', 'en_attente'].includes(r.statut)) throw badRequest('Annulez d’abord la réservation (les réservations actives ne peuvent pas être supprimées)');
+  const [{ n }] = await q("SELECT COUNT(*) AS n FROM payments WHERE reservation_id = ? AND status IN ('completed','awaiting_validation')", [r.id]);
+  if (Number(n) > 0 || Number(r.montant_paye) > 0) throw conflict('Cette réservation comporte un paiement encaissé : elle est conservée pour la comptabilité');
+  await tx(async (conn) => {
+    await conn.query('DELETE FROM slot_locks WHERE reservation_id = ?', [r.id]);
+    await conn.query('DELETE FROM payments WHERE reservation_id = ?', [r.id]); // tentatives abandonnées uniquement
+    await conn.query('DELETE FROM order_milestones WHERE reservation_id = ?', [r.id]);
+    await conn.query('DELETE FROM reservations WHERE id = ?', [r.id]);
+  });
   res.json({ success: true });
 }));
 
