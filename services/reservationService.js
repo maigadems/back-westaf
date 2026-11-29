@@ -158,7 +158,8 @@ export const createBooking = async (user, input) => {
         start ? JSON.stringify(rangeToLegacySlots(start, end)) : null, hours, total, deposit ? 'partiel' : 'total',
         LEGACY_TYPES[service.slug] || service.slug, tracks, token, addMinutes(new Date(), holdMinutes)]
     );
-    if (start) await lockSlots(conn, id, start, end);
+    // Aucun créneau n'est bloqué tant que le paiement (acompte ou total) n'est pas confirmé :
+    // le premier client dont le paiement est validé obtient l'heure (voir confirmInitialPayment).
     if (addon) await conn.query('UPDATE reservations SET addon_service_id = ?, addon_unit_price = ? WHERE id = ?', [addon.id, addon.price, id]);
     if (plan) amountNow = await insertMilestones(conn, id, total, plan);
     await logHistory(id, user, 'created', { to: start, service: service.name, amountNow }, conn);
@@ -167,8 +168,9 @@ export const createBooking = async (user, input) => {
   return { reservation: await getReservation(id), amountNow };
 };
 
-// Réservation saisie par l'administration (client venu au studio ou par téléphone) :
-// confirmée immédiatement, le paiement est encaissé ensuite (en ligne ou en espèces).
+// Réservation saisie par l'administration (client venu au studio ou par téléphone).
+// Session à l'heure payante : en attente tant que l'administrateur n'a pas déclaré l'acompte ou le
+// paiement intégral reçu (déclaration possible à la création ou plus tard, bouton « Paiement reçu »).
 export const adminCreateBooking = async (actor, input) => {
   const service = await one('SELECT * FROM services WHERE id = ?', [Number(input.service_id)]);
   if (!service || service.booking_mode === 'quote') throw badRequest('Service invalide');
@@ -198,17 +200,30 @@ export const adminCreateBooking = async (actor, input) => {
   if (input.montant_total !== undefined && input.montant_total !== '') total = Number(input.montant_total);
   if (!Number.isInteger(total) || total < 0) throw badRequest('Montant invalide');
 
+  // Session payante à l'heure : comme en ligne, rien n'est bloqué sans paiement.
+  // payment_received : 'none' (en attente), 'deposit' (acompte reçu) ou 'full' (paiement intégral reçu)
+  const pending = !!start && total > 0;
+  const received = pending && ['deposit', 'full'].includes(input.payment_received) ? input.payment_received : 'none';
+  let receivedAmount = 0;
+  if (received === 'full') receivedAmount = total;
+  if (received === 'deposit') {
+    receivedAmount = input.amount_received !== undefined && input.amount_received !== null && input.amount_received !== ''
+      ? Number(input.amount_received) : Math.ceil((total * (service.deposit_percent || 50)) / 100);
+    if (!Number.isInteger(receivedAmount) || receivedAmount <= 0 || receivedAmount > total) throw badRequest('Montant de l’acompte invalide');
+  }
+
   const id = crypto.randomUUID();
   await tx(async (conn) => {
     await conn.query(
       `INSERT INTO reservations (id, user_id, service_id, nom, email, telephone, message, date_reservation, start_at, end_at, creneaux,
          duree_heures, montant_total, type_paiement, montant_paye, payment_status, statut, session_status, type_service, nombre_titres, action_token)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'total', 0, ?, 'confirmee', ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'total', 0, ?, ?, ?, ?, ?, ?)`,
       [id, userId, service.id, nom, mail, phone, String(input.message || '').slice(0, 2000), start ? start.slice(0, 10) : todayStr(), start, end,
         start ? JSON.stringify(rangeToLegacySlots(start, end)) : null, hours, total, total === 0 ? 'paye' : 'non_paye',
-        total === 0 && start ? 'autorisee' : 'planifiee', LEGACY_TYPES[service.slug] || service.slug, tracks, crypto.randomBytes(24).toString('hex')]
+        pending ? 'en_attente' : 'confirmee', total === 0 && start ? 'autorisee' : 'planifiee', LEGACY_TYPES[service.slug] || service.slug, tracks,
+        crypto.randomBytes(24).toString('hex')]
     );
-    if (start) await lockSlots(conn, id, start, end);
+    if (start && !pending) await lockSlots(conn, id, start, end); // séance offerte (0 FCFA)
     if (addon) await conn.query('UPDATE reservations SET addon_service_id = ?, addon_unit_price = ? WHERE id = ?', [addon.id, addon.price, id]);
     if (service.booking_mode === 'per_track' && total > 0) {
       await insertMilestones(conn, id, total, planFromService(service), { firstStatus: 'demande' });
@@ -217,8 +232,42 @@ export const adminCreateBooking = async (actor, input) => {
     await logHistory(id, actor, 'created', { to: start, service: service.name, by: 'admin' }, conn);
   });
   let r = await getReservation(id);
+  if (receivedAmount > 0) {
+    try {
+      r = await declareInitialPayment(r, actor, receivedAmount);
+    } catch (e) {
+      await abandonHold(id); // créneau pris entre-temps : la réservation n'est pas conservée
+      throw e;
+    }
+  }
   if (input.engineer_id) r = await assignEngineer(r, Number(input.engineer_id), actor);
   return r;
+};
+
+// L'administrateur déclare avoir reçu l'acompte ou le paiement intégral (espèces, Wave…) d'une
+// réservation en attente : le système enregistre le paiement puis valide la réservation et le créneau,
+// à condition que personne ne l'ait payé avant.
+export const declareInitialPayment = async (res, actor, amountRaw) => {
+  if (!['en_attente', 'expiree'].includes(res.statut)) throw badRequest('Cette réservation n’attend pas de paiement initial');
+  const amount = amountRaw === undefined || amountRaw === null || amountRaw === '' ? res.montant_total : Number(amountRaw);
+  if (!Number.isInteger(amount) || amount <= 0 || amount > res.montant_total) throw badRequest(`Montant invalide (1 à ${res.montant_total} FCFA)`);
+  if (res.start_at) {
+    if (res.start_at <= nowSql()) throw badRequest('Ce créneau est passé : créez une nouvelle réservation');
+    await assertSlotAvailable(res.start_at, res.duree_heures || 1, { excludeReservationId: res.id, ignoreLeadTime: true, ignoreWindow: true });
+  }
+  const ref = `CASH_${res.id.slice(0, 8)}_${Date.now()}`;
+  await q(
+    `INSERT INTO payments (reservation_id, ref_command, kind, method, amount, status, validated_by, completed_at)
+     VALUES (?, ?, 'initial', 'cash', ?, 'completed', ?, UTC_TIMESTAMP())`,
+    [res.id, ref, amount, actor.id]
+  );
+  if (amount < res.montant_total) await q("UPDATE reservations SET type_paiement = 'partiel' WHERE id = ?", [res.id]);
+  const out = await confirmInitialPayment(res.id, { amount, provider_method: 'cash' }, { strict: true });
+  if (out.status === 'strict_conflict') {
+    await q("UPDATE payments SET status = 'canceled' WHERE ref_command = ?", [ref]);
+    throw conflict('Ce créneau vient d’être payé par un autre client. Choisissez un autre horaire.', { code: 'SLOT_TAKEN' });
+  }
+  return out.reservation;
 };
 
 // Mastering proposé en option lors d'une commande de mixage (service actif avec un tarif)
@@ -241,7 +290,7 @@ const lockSlots = async (conn, reservationId, start, end) => {
 
 const releaseSlots = (conn, reservationId) => conn.query('DELETE FROM slot_locks WHERE reservation_id = ?', [reservationId]);
 
-// Libère les créneaux non payés à l'expiration du délai de paiement
+// Expire les réservations non payées à l'expiration du délai de paiement
 export const expireHolds = async () => {
   const rows = await q("SELECT id FROM reservations WHERE statut = 'en_attente' AND hold_expires_at IS NOT NULL AND hold_expires_at < UTC_TIMESTAMP()");
   for (const r of rows) {
@@ -269,21 +318,49 @@ export const abandonHold = async (id) =>
 const derivePaymentStatus = (total, paid) => (paid >= total && total > 0 ? 'paye' : paid > 0 ? 'acompte' : 'non_paye');
 
 // Paiement initial (acompte ou total) confirmé par PayTech
-export const confirmInitialPayment = async (reservationId, payment) => {
-  const outcome = await tx(async (conn) => {
+const isDeadlock = (e) => ['ER_LOCK_DEADLOCK', 'ER_LOCK_WAIT_TIMEOUT'].includes(e?.code);
+const withRetry = async (fn, tries = 4) => {
+  for (let i = 1; ; i++) {
+    try { return await fn(); } catch (e) {
+      if (!isDeadlock(e) || i >= tries) throw e;
+      await new Promise((r) => setTimeout(r, 50 * i + Math.floor(Math.random() * 50)));
+    }
+  }
+};
+
+// strict : paiement déclaré par l'administrateur — si le créneau est déjà pris, rien n'est validé
+// et l'erreur lui est renvoyée (il choisit un autre horaire avec le client).
+export const confirmInitialPayment = async (reservationId, payment, { strict = false } = {}) => {
+  // Deux paiements confirmés au même instant peuvent se bloquer mutuellement (deadlock MySQL) :
+  // la transaction annulée est rejouée et trouve alors le créneau attribué à l'autre client.
+  const outcome = await withRetry(() => tx(async (conn) => {
     const [[r]] = await conn.query('SELECT * FROM reservations WHERE id = ? FOR UPDATE', [reservationId]);
     if (!r) return { status: 'missing' };
     if (r.statut === 'confirmee' || r.statut === 'terminee') return { status: 'already' };
-    // Réservation expirée entre-temps : on tente de reprendre le créneau
-    if (r.statut === 'expiree' && r.start_at) {
-      try {
-        await lockSlots(conn, r.id, r.start_at, r.end_at);
-      } catch {
+    // Le créneau n'est attribué qu'au moment où le paiement est confirmé : premier payé, premier servi.
+    // L'index unique de slot_locks garantit qu'un seul paiement peut obtenir une heure donnée.
+    if (r.start_at) {
+      let reason = null;
+      if (r.start_at <= nowSql()) reason = 'Créneau déjà passé au moment du paiement';
+      else {
+        try {
+          await releaseSlots(conn, r.id); // anciens verrous éventuels de cette même réservation
+          await lockSlots(conn, r.id, r.start_at, r.end_at);
+        } catch (e) {
+          if (e.status !== 409) throw e;
+          reason = 'Créneau obtenu par un autre client qui a payé avant';
+        }
+      }
+      if (reason && strict) {
+        await releaseSlots(conn, r.id);
+        return { status: 'strict_conflict' };
+      }
+      if (reason) {
         await releaseSlots(conn, r.id); // retire les heures partiellement verrouillées
-        await conn.query("UPDATE reservations SET statut = 'a_traiter', montant_paye = montant_paye + ?, payment_status = ? WHERE id = ?", [
-          payment.amount, derivePaymentStatus(r.montant_total, r.montant_paye + payment.amount), r.id
+        await conn.query("UPDATE reservations SET statut = 'a_traiter', montant_paye = montant_paye + ?, payment_status = ?, hold_expires_at = NULL WHERE id = ?", [
+          payment.amount, derivePaymentStatus(Number(r.montant_total), Number(r.montant_paye) + Number(payment.amount)), r.id
         ]);
-        await logHistory(r.id, null, 'payment_conflict', { amount: payment.amount, reason: 'Créneau repris par un autre client' }, conn);
+        await logHistory(r.id, null, 'payment_conflict', { amount: payment.amount, reason }, conn);
         return { status: 'conflict' };
       }
     }
@@ -295,9 +372,18 @@ export const confirmInitialPayment = async (reservationId, payment) => {
       [paid, ps, ps, r.id]
     );
     await markDepositPaid(conn, r.id);
+    // Les autres réservations non payées sur ces heures ne peuvent plus aboutir
+    if (r.start_at) {
+      await conn.query(
+        `UPDATE reservations SET statut = 'expiree', hold_expires_at = NULL
+         WHERE statut = 'en_attente' AND id <> ? AND start_at IS NOT NULL AND start_at < ? AND end_at > ?`,
+        [r.id, r.end_at, r.start_at]
+      );
+    }
     await logHistory(r.id, null, 'payment_initial', { amount: payment.amount, method: payment.provider_method || 'online', status: ps }, conn);
     return { status: 'confirmed' };
-  });
+  }));
+  if (outcome.status === 'strict_conflict') return outcome;
   if (outcome.status === 'confirmed' || outcome.status === 'conflict') await issueAfterPayment(reservationId);
   const res = await getReservation(reservationId);
   if (outcome.status === 'confirmed') await notify.bookingConfirmed(res, payment.amount);
@@ -350,6 +436,7 @@ export const requestCashPayment = async (res, via = 'web') => {
 export const validateCashPayment = async (res, actor) => {
   if (res.payment_status === 'paye') throw badRequest('Cette réservation est déjà réglée');
   if (['annulee', 'expiree'].includes(res.statut)) throw badRequest('Réservation annulée');
+  if (res.statut === 'en_attente') throw badRequest('Enregistrez d’abord l’acompte ou le paiement reçu (bouton « Paiement reçu »)');
   const amount = res.solde;
   await tx(async (conn) => {
     const [[p]] = await conn.query(
@@ -502,7 +589,9 @@ export const adminUpdateReservation = async (res, input, actor) => {
   if (input.statut && input.statut !== current.statut) {
     if (input.statut === 'annulee') current = await cancelReservation(current, actor, input.cancel_reason || '');
     else if (input.statut === 'terminee') current = await setSessionStatus(current, 'terminee', actor, { force: true });
-    else if (input.statut === 'confirmee' && ['a_traiter', 'en_attente'].includes(current.statut)) {
+    else if (input.statut === 'confirmee' && current.statut === 'en_attente') {
+      throw badRequest('Une réservation n’est confirmée qu’après paiement : utilisez « Paiement reçu »');
+    } else if (input.statut === 'confirmee' && current.statut === 'a_traiter') {
       await tx(async (conn) => {
         if (current.start_at) {
           await releaseSlots(conn, current.id);

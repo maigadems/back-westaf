@@ -116,9 +116,15 @@ export const handleIpn = async (b) => {
   if (!upd.affectedRows) return { handled: 'duplicate' };
 
   const p = { ...payment, provider_method: b.payment_method };
-  if (payment.kind === 'initial') await confirmInitialPayment(payment.reservation_id, p);
-  else if (payment.kind === 'milestone') await confirmMilestonePayment(p);
-  else await confirmBalancePayment(payment.reservation_id, p);
+  try {
+    if (payment.kind === 'initial') await confirmInitialPayment(payment.reservation_id, p);
+    else if (payment.kind === 'milestone') await confirmMilestonePayment(p);
+    else await confirmBalancePayment(payment.reservation_id, p);
+  } catch (e) {
+    // Traitement interrompu : le paiement redevient « en attente » pour qu'un nouvel envoi de l'IPN soit traité
+    await q("UPDATE payments SET status = 'pending', completed_at = NULL WHERE id = ?", [payment.id]).catch(() => {});
+    throw e;
+  }
   return { handled: payment.kind };
 };
 

@@ -125,7 +125,8 @@ export const getDaySlots = async (date, hours, { excludeReservationId = null, ig
 
 // Résumé sur plusieurs jours : nombre de créneaux libres par date
 export const getDaysSummary = async (from, days, hours, opts = {}) => {
-  const start = isValidDate(from) ? from : todayStr();
+  // Jamais de dates passées
+  const start = isValidDate(from) && from > todayStr() ? from : todayStr();
   const count = Math.min(Math.max(Number(days) || 14, 1), 62);
   const to = addDays(start, count - 1);
   const constraints = await loadConstraints(start, to);
@@ -134,7 +135,8 @@ export const getDaysSummary = async (from, days, hours, opts = {}) => {
     const date = addDays(start, i);
     const slots = await getDaySlots(date, hours, { ...opts, constraints });
     const day = constraints.hours[weekday(date)];
-    out.push({ date, open: !!day?.is_open, available: slots.filter((s) => s.available).length });
+    // Un jour dont toutes les heures sont passées (ex. aujourd'hui en fin de soirée) n'est plus proposé
+    out.push({ date, open: !!day?.is_open && slots.length > 0, available: slots.filter((s) => s.available).length });
   }
   return out;
 };
@@ -156,7 +158,7 @@ export const engineerIsFree = async (engineerId, start, end, excludeReservationI
   const absences = await q('SELECT id FROM engineer_unavailability WHERE user_id = ? AND start_at < ? AND end_at > ?', [engineerId, end, start]);
   if (absences.length) return { free: false, reason: 'absent' };
   const busy = await q(
-    `SELECT id FROM reservations WHERE engineer_id = ? AND statut IN ('confirmee','en_attente') AND start_at < ? AND end_at > ? AND id <> ?`,
+    `SELECT id FROM reservations WHERE engineer_id = ? AND statut = 'confirmee' AND start_at < ? AND end_at > ? AND id <> ?`,
     [engineerId, end, start, excludeReservationId || '']
   );
   if (busy.length) return { free: false, reason: 'occupe' };

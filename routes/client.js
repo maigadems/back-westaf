@@ -3,7 +3,7 @@ import { one } from '../config/db.js';
 import { ah, badRequest, notFound } from '../lib/http.js';
 import { isValidDate, minutesUntil } from '../lib/time.js';
 import { requireClient } from '../middleware/auth.js';
-import { getDaySlots, getDaysSummary } from '../services/availabilityService.js';
+import { assertSlotAvailable, getDaySlots, getDaysSummary } from '../services/availabilityService.js';
 import { getInt } from '../services/settingsService.js';
 import { getInvoice, listInvoices, sendInvoice } from '../services/invoiceService.js';
 import { invoiceFilename, renderInvoicePdf } from '../services/invoicePdf.js';
@@ -61,6 +61,8 @@ router.post('/reservations', ah(async (req, res) => {
 router.post('/reservations/:id/resume-payment', ah(async (req, res) => {
   const r = assertOwner(await getReservation(req.params.id), req.user);
   if (r.statut !== 'en_attente') throw badRequest('Cette réservation n’attend pas de paiement');
+  // Le créneau n'est pas réservé tant que rien n'est payé : il a pu être pris entre-temps
+  if (r.start_at) await assertSlotAvailable(r.start_at, r.duree_heures || 1, { excludeReservationId: r.id });
   // Même montant que la première tentative (acompte ou total)
   const last = await one("SELECT amount FROM payments WHERE reservation_id = ? AND kind = 'initial' ORDER BY id DESC LIMIT 1", [r.id]);
   const amount = last ? Number(last.amount) : r.montant_total;

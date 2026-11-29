@@ -62,7 +62,7 @@ app.use('/', webhookRoutes);
 app.get('/reservations/slots', ah(async (req, res) => {
   if (!isValidDate(req.query.date)) throw badRequest('Date invalide');
   const [rows] = await pool.query(
-    "SELECT r.start_at, r.end_at FROM reservations r WHERE r.start_at IS NOT NULL AND DATE(r.start_at) = ? AND r.statut IN ('confirmee','en_attente')",
+    "SELECT r.start_at, r.end_at FROM reservations r WHERE r.start_at IS NOT NULL AND DATE(r.start_at) = ? AND r.statut = 'confirmee'",
     [req.query.date]
   );
   res.json({ slots: rows.flatMap((r) => rangeToLegacySlots(r.start_at, r.end_at)) });

@@ -218,9 +218,13 @@ test('réservation + paiement PayTech + notifications WhatsApp', async () => {
   assert.equal(pay.item_price, 30000);
   assert.equal(pay.ipn_url, 'https://api.test/ipn');
 
-  // Créneau bloqué pendant le paiement : un autre client ne peut pas le prendre
+  // Rien n'est bloqué tant que le paiement n'est pas confirmé : un autre client peut encore tenter sa chance
+  const [noLock] = await pool.query('SELECT COUNT(*) AS n FROM slot_locks WHERE reservation_id = ?', [state.resId]);
+  assert.equal(Number(noLock[0].n), 0, 'aucune heure bloquée sans paiement');
+  const cal = await api('GET', `/admin/calendar?from=${state.day}&to=${state.day}`, { token: state.admin });
+  assert.ok(!cal.data.reservations.some((x) => x.id === state.resId), 'réservation non payée absente du planning');
   const other = await api('POST', '/client/reservations', { token: state.legacyToken, body: { service_id: state.studio.id, start: `${state.day} 11:00`, hours: 1 } });
-  assert.ok([400, 409].includes(other.status), 'double réservation refusée');
+  assert.equal(other.status, 201, JSON.stringify(other.data));
 
   // IPN non authentique refusée
   const fake = await api('POST', '/ipn', { body: { type_event: 'sale_complete', ref_command: pay.ref_command, item_price: 30000, hmac_compute: 'abc' } });
@@ -232,6 +236,13 @@ test('réservation + paiement PayTech + notifications WhatsApp', async () => {
   assert.equal(again.status, 200, 'IPN rejouée sans effet');
   const [[res]] = await pool.query('SELECT statut, payment_status, montant_paye, session_status FROM reservations WHERE id = ?', [state.resId]);
   assert.deepEqual(res, { statut: 'confirmee', payment_status: 'acompte', montant_paye: 30000, session_status: 'planifiee' });
+  // Le premier payé obtient l'heure : la tentative non payée de l'autre client est close
+  const [[lost]] = await pool.query('SELECT statut FROM reservations WHERE id = ?', [other.data.reservation.id]);
+  assert.equal(lost.statut, 'expiree');
+  const resume = await api('POST', `/client/reservations/${other.data.reservation.id}/resume-payment`, { token: state.legacyToken });
+  assert.equal(resume.status, 400);
+  const taken = await api('POST', '/client/reservations', { token: state.legacyToken, body: { service_id: state.studio.id, start: `${state.day} 11:00`, hours: 1 } });
+  assert.ok([400, 409].includes(taken.status), 'créneau payé non réservable');
 
   const msgs = sent.whatsapp.slice(before);
   const toJeuss = msgs.find((m) => m.to === '221778600482');
@@ -248,16 +259,40 @@ test('réservation + paiement PayTech + notifications WhatsApp', async () => {
   assert.ok(n.data.notifications.some((x) => x.type === 'booking_new'));
 });
 
-test('concurrence : un seul des deux clients obtient le créneau', async () => {
+test('concurrence : seul le premier paiement confirmé obtient le créneau', async () => {
   const day = futureDay(4);
   const [a, b] = await Promise.all([
-    api('POST', '/client/reservations', { token: state.client, body: { service_id: state.studio.id, start: `${day} 15:00`, hours: 2 } }),
-    api('POST', '/client/reservations', { token: state.legacyToken, body: { service_id: state.studio.id, start: `${day} 16:00`, hours: 1 } })
+    api('POST', '/client/reservations', { token: state.client, body: { service_id: state.studio.id, start: `${day} 15:00`, hours: 2, payment_option: 'full' } }),
+    api('POST', '/client/reservations', { token: state.legacyToken, body: { service_id: state.studio.id, start: `${day} 16:00`, hours: 1, payment_option: 'full' } })
   ]);
-  const okCount = [a, b].filter((x) => x.status === 201).length;
-  assert.equal(okCount, 1, `${a.status} / ${b.status}`);
+  assert.equal(a.status, 201, JSON.stringify(a.data));
+  assert.equal(b.status, 201, JSON.stringify(b.data));
+  const payOf = async (id) => {
+    const [[p]] = await pool.query("SELECT ref_command, amount FROM payments WHERE reservation_id = ? AND kind = 'initial'", [id]);
+    return { ref_command: p.ref_command, item_price: Number(p.amount) };
+  };
+  const ids = [a.data.reservation.id, b.data.reservation.id];
+  state.raceIds = ids;
+  await Promise.all([ipn(await payOf(ids[0])), ipn(await payOf(ids[1]))]);
+  const [rows] = await pool.query('SELECT id, statut FROM reservations WHERE id IN (?, ?)', ids);
+  const statuses = rows.map((r) => r.statut).sort();
+  assert.deepEqual(statuses, ['a_traiter', 'confirmee'], JSON.stringify(rows));
+  const winner = rows.find((r) => r.statut === 'confirmee').id;
   const [locks] = await pool.query('SELECT reservation_id FROM slot_locks WHERE slot_start = ?', [`${day} 16:00:00`]);
-  assert.equal(locks.length, 1);
+  assert.deepEqual(locks.map((l) => l.reservation_id), [winner]);
+  const [loserLocks] = await pool.query('SELECT COUNT(*) AS n FROM slot_locks WHERE reservation_id = ?', [ids.find((x) => x !== winner)]);
+  assert.equal(Number(loserLocks[0].n), 0);
+});
+
+test('dates passées : jamais proposées ni réservables', async () => {
+  const svc = state.studio;
+  const yesterday = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+  const days = await api('GET', `/public/availability/days?service_id=${svc.id}&hours=1&from=${yesterday}`);
+  assert.ok(days.data.days.every((d) => d.date >= new Date().toISOString().slice(0, 10)), 'aucun jour passé');
+  const slots = await api('GET', `/public/availability/slots?service_id=${svc.id}&hours=1&date=${yesterday}`);
+  assert.equal(slots.data.slots.length, 0);
+  const r = await api('POST', '/client/reservations', { token: state.client, body: { service_id: svc.id, start: `${yesterday} 10:00`, hours: 1 } });
+  assert.equal(r.status, 400);
 });
 
 test('report : libère l’ancien créneau, bloque le nouveau, limite des 2 h', async () => {
@@ -292,6 +327,25 @@ test('ingénieur : affectation, aucune donnée financière', async () => {
   assert.equal(r.status, 201, JSON.stringify(r.data));
   state.engRes = r.data.reservation;
   assert.equal(state.engRes.montant_total, 90000);
+  // Même saisie par l'admin, une session n'est validée qu'avec un paiement
+  assert.equal(state.engRes.statut, 'en_attente');
+  const [noLock] = await pool.query('SELECT COUNT(*) AS n FROM slot_locks WHERE reservation_id = ?', [state.engRes.id]);
+  assert.equal(Number(noLock[0].n), 0, 'aucune heure bloquée sans paiement');
+  assert.equal((await api('GET', '/engineer/sessions', { token: state.engineer })).data.sessions.length, 0);
+  const forced = await api('PATCH', `/admin/reservations/${state.engRes.id}`, { token: state.admin, body: { statut: 'confirmee' } });
+  assert.equal(forced.status, 400, 'confirmation sans paiement refusée');
+  assert.equal((await api('POST', `/admin/reservations/${state.engRes.id}/validate-cash`, { token: state.admin })).status, 400);
+  // L'admin déclare l'acompte reçu : le système valide la réservation et bloque les heures
+  const tooMuch = await api('POST', `/admin/reservations/${state.engRes.id}/declare-payment`, { token: state.admin, body: { amount: 100000 } });
+  assert.equal(tooMuch.status, 400);
+  const dep = await api('POST', `/admin/reservations/${state.engRes.id}/declare-payment`, { token: state.admin, body: { amount: 45000 } });
+  assert.equal(dep.status, 200, JSON.stringify(dep.data));
+  assert.equal(dep.data.reservation.statut, 'confirmee');
+  assert.equal(dep.data.reservation.payment_status, 'acompte');
+  assert.equal(dep.data.reservation.session_status, 'planifiee');
+  const [locked] = await pool.query('SELECT COUNT(*) AS n FROM slot_locks WHERE reservation_id = ?', [state.engRes.id]);
+  assert.equal(Number(locked[0].n), 3);
+  assert.equal((await api('POST', `/admin/reservations/${state.engRes.id}/declare-payment`, { token: state.admin, body: { amount: 45000 } })).status, 400, 'pas de double déclaration');
 
   const list = await api('GET', '/engineer/sessions', { token: state.engineer });
   assert.equal(list.status, 200);
@@ -319,7 +373,7 @@ test('ingénieur : affectation, aucune donnée financière', async () => {
 test('paiement en espèces : demande, notification Jeuss, validation, « Autorisée à commencer »', async () => {
   const [[{ action_token }]] = await pool.query('SELECT action_token FROM reservations WHERE id = ?', [state.engRes.id]);
   const page = await api('GET', `/actions/${action_token}`);
-  assert.equal(page.data.reservation.amount_due, 90000);
+  assert.equal(page.data.reservation.amount_due, 45000, 'solde après l’acompte');
   const before = sent.whatsapp.length;
   const cash = await api('POST', `/actions/${action_token}/pay-cash`);
   assert.equal(cash.status, 200);
@@ -360,9 +414,11 @@ test('rappel 2 h avant et lien de paiement 10 min avant (sans doublon)', async (
   // Réservation confirmée qui commence dans 100 min, solde restant dû
   // Heure pleine située entre 60 et 120 min dans le futur
   const startAt = toSql(new Date(Math.ceil(Date.now() / 3600000) * 3600000 + 3600000)).slice(0, 16) + ':00';
-  const r = await api('POST', '/admin/reservations', { token: state.admin, body: { service_id: state.studio.id, start: startAt, hours: 1, nom: 'Rappel Test', telephone: '77 123 45 67' } });
+  const r = await api('POST', '/admin/reservations', { token: state.admin, body: { service_id: state.studio.id, start: startAt, hours: 1, nom: 'Rappel Test', telephone: '77 123 45 67', payment_received: 'deposit', amount_received: 15000 } });
   assert.equal(r.status, 201, JSON.stringify(r.data));
-  await pool.query('UPDATE reservations SET created_at = UTC_TIMESTAMP() - INTERVAL 1 DAY, montant_paye = 15000, payment_status = ? WHERE id = ?', ['acompte', r.data.reservation.id]);
+  assert.equal(r.data.reservation.statut, 'confirmee', 'acompte déclaré à la création');
+  assert.equal(r.data.reservation.montant_paye, 15000);
+  await pool.query('UPDATE reservations SET created_at = UTC_TIMESTAMP() - INTERVAL 1 DAY WHERE id = ?', [r.data.reservation.id]);
   const before = sent.whatsapp.length;
   assert.equal(await runReminders(), 1);
   assert.equal(await runReminders(), 0, 'pas de second rappel');
@@ -487,6 +543,7 @@ test('factures : émission, numérotation, cloisonnement', async () => {
 
   // Réservation historique (acompte) : facture créée par la migration, partiellement payée
   const legacy = await api('GET', '/client/invoices', { token: state.legacyToken });
+  legacy.data.invoices = legacy.data.invoices.filter((i) => !state.raceIds.includes(i.reservation_id)); // hors test de concurrence
   assert.equal(legacy.data.invoices.length, 1);
   assert.equal(legacy.data.invoices[0].paid, 30000);
   assert.equal(legacy.data.invoices[0].status, 'partielle');
@@ -516,6 +573,14 @@ test('factures : émission, numérotation, cloisonnement', async () => {
   const day = futureDay(9);
   const r = await api('POST', '/admin/reservations', { token: state.admin, body: { service_id: state.studio.id, start: `${day} 12:00`, hours: 1, nom: 'Sans paiement', telephone: '77 000 11 22' } });
   assert.equal((await api('POST', `/admin/reservations/${r.data.reservation.id}/invoice`, { token: state.admin })).status, 400);
+  // Paiement intégral déclaré à la création : réservation validée, mais pas sur un créneau déjà payé
+  const full = await api('POST', '/admin/reservations', { token: state.admin, body: { service_id: state.studio.id, start: `${day} 12:00`, hours: 1, nom: 'Payé cash', telephone: '77 000 11 23', payment_received: 'full' } });
+  assert.equal(full.status, 201, JSON.stringify(full.data));
+  assert.deepEqual([full.data.reservation.statut, full.data.reservation.payment_status, full.data.reservation.session_status], ['confirmee', 'paye', 'autorisee']);
+  const clash = await api('POST', `/admin/reservations/${r.data.reservation.id}/declare-payment`, { token: state.admin, body: {} });
+  assert.ok([400, 409].includes(clash.status), 'créneau déjà payé par un autre client');
+  const [[still]] = await pool.query('SELECT statut, montant_paye FROM reservations WHERE id = ?', [r.data.reservation.id]);
+  assert.deepEqual(still, { statut: 'expiree', montant_paye: 0 }, 'réservation non payée close quand le créneau est payé par un autre');
 });
 
 test('factures : téléchargement PDF (client, admin) et contrôle d’accès', async () => {
@@ -568,6 +633,7 @@ test('session de plusieurs heures : créneaux, blocage complet, facture', async 
   const r = await api('POST', '/client/reservations', { token: state.client, body: { service_id: svc.id, start: `${day} 10:00`, hours: 6, payment_option: 'full' } });
   assert.equal(r.status, 201, JSON.stringify(r.data));
   assert.equal(r.data.amountNow, 180000);
+  await ipn(sent.paytech.at(-1)); // les heures ne sont bloquées qu'une fois le paiement confirmé
   const [locks] = await pool.query('SELECT slot_start FROM slot_locks WHERE reservation_id = ? ORDER BY slot_start', [r.data.reservation.id]);
   assert.equal(locks.length, 6, '6 heures bloquées');
   assert.equal(locks[5].slot_start, `${day} 15:00:00`);
@@ -580,8 +646,7 @@ test('session de plusieurs heures : créneaux, blocage complet, facture', async 
   assert.equal(slots.data.slots.find((s) => s.start === `${day} 08:00:00`).available, false);
   assert.equal(slots.data.slots.find((s) => s.start === `${day} 16:00:00`).available, true);
 
-  // Paiement → facture avec la bonne quantité
-  await ipn(sent.paytech.at(-1));
+  // Facture avec la bonne quantité
   const inv = (await api('GET', '/client/invoices', { token: state.client })).data.invoices.find((i) => i.reservation_id === r.data.reservation.id);
   const detail = await api('GET', `/client/invoices/${inv.id}`, { token: state.client });
   assert.equal(detail.data.invoice.lines[0].quantity, 6);

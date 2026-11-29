@@ -9,7 +9,7 @@ import { isValidDate, isValidDateTime, normDateTime } from '../lib/time.js';
 import { requireAdmin } from '../middleware/auth.js';
 import {
   adminCreateBooking, adminUpdateReservation, assignEngineer, cancelReservation, forAdmin, getReservation, listReservations,
-  rescheduleReservation, setSessionStatus, validateCashPayment
+  rescheduleReservation, setSessionStatus, validateCashPayment, declareInitialPayment
 } from '../services/reservationService.js';
 import { getHistory } from '../services/historyService.js';
 import { dashboardStats } from '../services/statsService.js';
@@ -56,7 +56,7 @@ router.get('/calendar', ah(async (req, res) => {
   const { from, to } = req.query;
   if (!isValidDate(from) || !isValidDate(to)) throw badRequest('Période invalide');
   const [reservations, closures, unavailability] = await Promise.all([
-    listReservations({ from, to, order: 'asc', includeHolds: true }),
+    listReservations({ from, to, order: 'asc' }), // réservations non payées exclues
     q('SELECT * FROM closures WHERE start_at <= ? AND end_at >= ? ORDER BY start_at', [`${to} 23:59:59`, `${from} 00:00:00`]),
     q(`SELECT u.*, TRIM(CONCAT(e.first_name,' ',e.last_name)) AS engineer_name FROM engineer_unavailability u JOIN users e ON e.id = u.user_id
        WHERE u.start_at <= ? AND u.end_at >= ? ORDER BY u.start_at`, [`${to} 23:59:59`, `${from} 00:00:00`])
@@ -101,6 +101,11 @@ router.get('/availability', ah(async (req, res) => {
 router.post('/reservations/:id/assign', ah(async (req, res) => {
   const id = req.body?.engineer_id ? Number(req.body.engineer_id) : null;
   res.json({ reservation: await assignEngineer(await load(req.params.id), id, req.user) });
+}));
+
+// Acompte ou paiement intégral reçu par le studio pour une réservation en attente : le système la valide
+router.post('/reservations/:id/declare-payment', ah(async (req, res) => {
+  res.json({ reservation: await declareInitialPayment(await load(req.params.id), req.user, req.body?.amount) });
 }));
 
 router.post('/reservations/:id/validate-cash', ah(async (req, res) => {
