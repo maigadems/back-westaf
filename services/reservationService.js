@@ -123,7 +123,7 @@ export const createBooking = async (user, input) => {
   const id = crypto.randomUUID();
   const token = crypto.randomBytes(24).toString('hex');
   const holdMinutes = await getInt('hold_minutes', 20);
-  // Anti-abus : chaque réservation non payée peut prévenir le studio (Orange Money, Wave sans API)
+  // Anti-abus : chaque réservation non payée peut prévenir le studio (Wave sans API)
   const [{ n: openUnpaid }] = await q(
     "SELECT COUNT(*) AS n FROM reservations WHERE user_id = ? AND statut = 'en_attente' AND created_at > UTC_TIMESTAMP() - INTERVAL 1 DAY",
     [user.id]
@@ -565,7 +565,7 @@ export const declarePaymentNotReceived = async (res, actor) => {
   return updated;
 };
 
-// Solde ou étape annoncé(e) (Orange Money, Wave sans API, espèces) mais NON reçu(e) : la demande est
+// Solde ou étape annoncé(e) (Wave sans API, espèces) mais NON reçu(e) : la demande est
 // refusée, la réservation reste telle quelle et le client peut repayer.
 export const rejectPendingPayment = async (res, actor) => {
   const pending = await q("SELECT * FROM payments WHERE reservation_id = ? AND status = 'awaiting_validation'", [res.id]);
@@ -587,7 +587,7 @@ export const listValidations = async () => {
   const initial = await q(
     `SELECT r.id, r.nom, r.telephone, r.statut, r.start_at, r.end_at, r.duree_heures, r.nombre_titres, r.montant_total, r.montant_paye,
             r.created_at, COALESCE(s.name, r.type_service) AS service_name,
-            (SELECT h.action FROM reservation_history h WHERE h.reservation_id = r.id AND h.action IN ('wave_redirect','orange_money_requested')
+            (SELECT h.action FROM reservation_history h WHERE h.reservation_id = r.id AND h.action = 'wave_redirect'
               ORDER BY h.id DESC LIMIT 1) AS last_method,
             (SELECT m.amount FROM order_milestones m WHERE m.reservation_id = r.id AND m.position = 1) AS first_step
      FROM reservations r LEFT JOIN services s ON s.id = r.service_id
@@ -604,12 +604,12 @@ export const listValidations = async () => {
      FROM payments p JOIN reservations r ON r.id = p.reservation_id LEFT JOIN services s ON s.id = r.service_id
      WHERE p.status = 'awaiting_validation' ORDER BY p.created_at DESC LIMIT 200`
   );
-  const methodOf = (txt) => (/orange_money/.test(String(txt || '')) ? 'orange_money' : /wave/.test(String(txt || '')) ? 'wave' : 'especes');
+  const methodOf = (txt) => (/wave/.test(String(txt || '')) ? 'wave' : 'especes');
   return [
     ...initial.map((r) => ({
       type: 'initial', reservation_id: r.id, nom: r.nom, telephone: r.telephone, service_name: r.service_name, statut: r.statut,
       start_at: r.start_at, end_at: r.end_at, amount: Number(r.first_step) || Number(r.montant_total), montant_total: Number(r.montant_total),
-      method: r.last_method === 'orange_money_requested' ? 'orange_money' : r.last_method === 'wave_redirect' ? 'wave' : 'studio',
+      method: r.last_method === 'wave_redirect' ? 'wave' : 'studio',
       created_at: r.created_at
     })),
     ...later.map((p) => ({

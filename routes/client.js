@@ -50,7 +50,7 @@ router.get('/reservations/:id', ah(async (req, res) => {
   res.json({ reservation: await withRules(r) });
 }));
 
-// Nouvelle réservation : paiement Wave ou Orange Money. Elle reste « en attente » (aucun créneau
+// Nouvelle réservation : paiement Wave. Elle reste « en attente » (aucun créneau
 // bloqué) et n'est validée qu'une fois le paiement confirmé (API Wave ou constat du studio).
 router.post('/reservations', ah(async (req, res) => {
   // Anti-abus : au plus 30 tentatives de réservation par compte et par heure

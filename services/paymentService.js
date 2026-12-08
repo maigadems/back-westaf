@@ -147,34 +147,8 @@ export const handleWaveWebhook = async (body) => {
   return syncWavePayment(payment);
 };
 
-// ---------------------------------------------------------------------------
-// Orange Money : transfert vers le numéro de Jeuss (Charles Mbaye Diagne). Pas d'API :
-// rien n'est validé tant que le studio n'a pas constaté la réception (« Paiement reçu »).
-// ---------------------------------------------------------------------------
-export const DEFAULT_ORANGE_MONEY_NUMBER = '221778600482';
-const displayPhone = (p) => {
-  const d = String(p).replace(/\D/g, '');
-  const local = d.startsWith('221') ? d.slice(3) : d;
-  return local.length === 9 ? `+221 ${local.slice(0, 2)} ${local.slice(2, 5)} ${local.slice(5, 7)} ${local.slice(7)}` : `+${d}`;
-};
-// Volontairement indépendant du numéro WhatsApp des alertes : l'argent ne change de destination
-// que si l'on modifie explicitement ce réglage.
-export const orangeMoneyNumber = async () => displayPhone((await getSetting('orange_money_number')) || DEFAULT_ORANGE_MONEY_NUMBER);
-
-export const startOrangeMoneyPayment = async (reservation, kind, amount, { via = 'web' } = {}) => {
-  if (!Number.isInteger(amount) || amount <= 0) throw badRequest('Montant invalide');
-  const number = await orangeMoneyNumber();
-  let r = reservation;
-  if (kind === 'initial') await logHistory(reservation.id, null, 'orange_money_requested', { amount, via, number });
-  else if (kind === 'milestone') r = await requestMilestoneCash(reservation, `orange_money_${via}`);
-  else r = await requestCashPayment(reservation, `orange_money_${via}`);
-  await notify.orangeMoneyPending(r, amount, number, kind);
-  return { provider: 'orange_money', number, amount, auto: false, reference: reservation.id.slice(0, 8).toUpperCase() };
-};
-
-// Choix du moyen de paiement par le client : 'orange_money' ou Wave (par défaut)
-export const startPayment = (method, reservation, kind, amount, opts = {}) =>
-  method === 'orange_money' ? startOrangeMoneyPayment(reservation, kind, amount, opts) : startWavePayment(reservation, kind, amount, opts);
+// Moyen de paiement unique : Wave (Orange Money retiré)
+export const startPayment = (_method, reservation, kind, amount, opts = {}) => startWavePayment(reservation, kind, amount, opts);
 
 export const startWavePayment = async (reservation, kind, amount, { via = 'web', milestone = null } = {}) => {
   if (!Number.isInteger(amount) || amount <= 0) throw badRequest('Montant invalide');

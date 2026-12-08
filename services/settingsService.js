@@ -8,8 +8,6 @@ const SCHEMA = {
   whatsapp_admin_number: { type: 'phone' },
   // Lien de paiement marchand Wave Business du studio (remplace PayTech)
   wave_payment_url: { type: 'url', public: true },
-  // Numéro Orange Money qui reçoit les paiements (Jeuss / Charles Mbaye Diagne). Validation manuelle.
-  orange_money_number: { type: 'phone', public: true },
   // API Wave Checkout (Wave Business > Développeurs) : confirmation automatique des paiements.
   // Secrets : jamais renvoyés en clair, ni publics.
   wave_api_key: { type: 'secret', max: 500 },
@@ -92,9 +90,8 @@ export const updateSettings = async (input) => {
     } else if (def.type === 'bool') {
       v = raw === true || v === '1' || v === 'true' ? '1' : '0';
     } else if (def.type === 'phone') {
-      if (!v && key === 'orange_money_number') { updates[key] = ''; continue; } // vide = numéro par défaut
       const p = intlPhone(v);
-      if (!p) throw badRequest(`Numéro ${key === 'orange_money_number' ? 'Orange Money' : 'WhatsApp'} invalide (format international, ex : +221 77 860 04 82)`);
+      if (!p) throw badRequest(`Numéro WhatsApp invalide (format international, ex : +221 77 860 04 82)`);
       v = p;
     } else if (def.type === 'url') {
       if (v && !/^https?:\/\/[^\s]+$/i.test(v)) throw badRequest(`URL invalide pour « ${key} »`);

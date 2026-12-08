@@ -118,18 +118,6 @@ export const wavePaymentPending = safe(async (r, amount) => {
   await waAdmin(r, 'admin_wave_pending', title, body, `admin_wave:${r.id}`);
 });
 
-// Le client a choisi Orange Money : transfert vers le numéro du studio, à vérifier à la main.
-export const orangeMoneyPending = safe(async (r, amount, number, kind = 'initial') => {
-  const title = 'Paiement Orange Money à vérifier';
-  const body = adminDetails(r, [
-    `Montant attendu sur Orange Money (${number}) : ${fcfa(amount)}`,
-    kind === 'initial' ? 'Vérifiez la réception, puis « Paiement reçu » ou « Paiement non reçu » dans l’administration'
-      : 'Vérifiez la réception, puis validez le paiement dans l’administration'
-  ]);
-  await notifyStaff({ type: 'orange_money_pending', title: `${title} — ${r.nom}`, body, reservationId: r.id, financial: true });
-  await waAdmin(r, 'admin_om_pending', title, body, `admin_om:${r.id}:${kind}:${amount}`);
-});
-
 // Paiement annoncé mais non reçu (refusé par le studio) : le client est prévenu et peut repayer
 export const paymentRejected = safe(async (r, amount) => {
   await notifyStaff({ type: 'payment_rejected', title: `Paiement refusé (non reçu) — ${r.nom}`, body: adminDetails(r, [`Montant annoncé : ${fcfa(amount)}`]), reservationId: r.id, financial: true });

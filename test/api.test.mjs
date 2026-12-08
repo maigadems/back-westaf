@@ -671,18 +671,17 @@ test('sécurité paiement : PayTech désactivé, montant Wave inférieur refusé
   assert.notEqual(row.statut, 'confirmee');
 });
 
-test('Orange Money et onglet Validations : approuver valide, refuser n’encaisse rien', async () => {
+test('Orange Money retiré (Wave seul) et onglet Validations : approuver valide, refuser n’encaisse rien', async () => {
   const svc = (await api('GET', '/public/services')).data.services.find((s) => s.slug === 'enregistrement-studio');
   const before = sent.whatsapp.length;
-  // 1. Réservation payée par Orange Money : en attente, rien de bloqué
+  // 1. Orange Money demandé : ignoré, seul Wave est proposé. En attente, rien de bloqué
   const a = await api('POST', '/client/reservations', { token: state.client, body: { service_id: svc.id, start: `${futureDay(16)} 10:00`, hours: 1, payment_option: 'full', payment_method: 'orange_money' } });
   assert.equal(a.status, 201, JSON.stringify(a.data));
-  assert.equal(a.data.provider, 'orange_money');
-  assert.equal(a.data.number, '+221 77 860 04 82', 'numéro de Jeuss');
+  assert.equal(a.data.provider, 'wave', 'Orange Money n’est plus proposé');
+  assert.ok(!a.data.number);
   assert.equal(a.data.amount, a.data.amountNow);
-  assert.ok(!a.data.redirectUrl);
-  const [[adminNum]] = await pool.query("SELECT svalue FROM settings WHERE skey = 'whatsapp_admin_number'");
-  assert.ok(sent.whatsapp.slice(before).some((m) => m.to === adminNum.svalue && /Orange Money/.test(JSON.stringify(m))), 'Jeuss prévenu');
+  assert.ok(a.data.redirectUrl, 'redirection Wave');
+  assert.ok(!sent.whatsapp.slice(before).some((m) => /Orange Money/.test(JSON.stringify(m))), 'plus aucune mention d’Orange Money');
   const [[lockA]] = await pool.query('SELECT COUNT(*) AS n FROM slot_locks WHERE reservation_id = ?', [a.data.reservation.id]);
   assert.equal(Number(lockA.n), 0, 'aucun créneau bloqué sans paiement vérifié');
   const mine = await api('GET', '/client/reservations', { token: state.client });
@@ -696,7 +695,7 @@ test('Orange Money et onglet Validations : approuver valide, refuser n’encaiss
   const v = await api('GET', '/admin/validations', { token: state.admin });
   assert.equal(v.status, 200);
   const itemA = v.data.items.find((x) => x.reservation_id === a.data.reservation.id);
-  assert.ok(itemA && itemA.method === 'orange_money' && itemA.type === 'initial', JSON.stringify(itemA));
+  assert.ok(itemA && itemA.method !== 'orange_money' && itemA.type === 'initial', JSON.stringify(itemA));
   assert.ok(v.data.items.some((x) => x.reservation_id === b.data.reservation.id));
   assert.equal((await api('GET', '/admin/validations', { token: state.client })).status, 403);
 
