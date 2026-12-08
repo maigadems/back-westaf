@@ -9,14 +9,15 @@ import { isValidDate, isValidDateTime, normDateTime } from '../lib/time.js';
 import { requireAdmin } from '../middleware/auth.js';
 import {
   adminCreateBooking, adminUpdateReservation, assignEngineer, cancelReservation, forAdmin, getReservation, listReservations,
-  rescheduleReservation, setSessionStatus, validateCashPayment, declareInitialPayment
+  rescheduleReservation, setSessionStatus, validateCashPayment, declareInitialPayment, declarePaymentNotReceived,
+  listValidations, rejectPendingPayment
 } from '../services/reservationService.js';
 import { getHistory } from '../services/historyService.js';
 import { dashboardStats } from '../services/statsService.js';
 import { listPayments, paymentSummary } from '../services/paymentService.js';
 import { listNotifications, markRead } from '../services/notificationService.js';
 import { listMessages, sendTemplate } from '../services/whatsappService.js';
-import { getSettings, updateSettings } from '../services/settingsService.js';
+import { adminSettings, getSetting, getSettings, updateSettings } from '../services/settingsService.js';
 import { getDaySlots, getOpeningHours, saveOpeningHours } from '../services/availabilityService.js';
 import { canManageRole, createUser, deleteUserByAdmin, findUserById, listUsers, publicUser, setUserPassword, updateUserByAdmin } from '../services/userService.js';
 import { sendPasswordResetEmail } from '../services/emailService.js';
@@ -106,6 +107,19 @@ router.post('/reservations/:id/assign', ah(async (req, res) => {
 // Acompte ou paiement intégral reçu par le studio pour une réservation en attente : le système la valide
 router.post('/reservations/:id/declare-payment', ah(async (req, res) => {
   res.json({ reservation: await declareInitialPayment(await load(req.params.id), req.user, req.body?.amount) });
+}));
+
+// Onglet « Validations » : tous les paiements à vérifier (réservations en attente, soldes et étapes annoncés)
+router.get('/validations', ah(async (_req, res) => res.json({ items: await listValidations() })));
+
+// Solde / étape annoncé(e) mais non reçu(e) : demande refusée, le client peut repayer
+router.post('/reservations/:id/reject-payment', ah(async (req, res) => {
+  res.json({ reservation: await rejectPendingPayment(await load(req.params.id), req.user) });
+}));
+
+// Paiement vérifié et non reçu : la réservation est close, le créneau libéré, le client prévenu
+router.post('/reservations/:id/payment-not-received', ah(async (req, res) => {
+  res.json({ reservation: await declarePaymentNotReceived(await load(req.params.id), req.user) });
 }));
 
 router.post('/reservations/:id/validate-cash', ah(async (req, res) => {
@@ -644,8 +658,9 @@ router.put('/productions-order', ah(async (req, res) => { await saveOrder('produ
 // ---------------------------------------------------------------- Paramètres, horaires, fermetures
 router.get('/settings', ah(async (_req, res) => {
   res.json({
-    settings: await getSettings(),
+    settings: await adminSettings(),
     integrations: {
+      wave: !!(await getSetting('wave_api_key')),
       whatsapp: whatsappConfigured(),
       whatsappWebhook: !!(config.whatsapp.verifyToken && config.whatsapp.appSecret),
       paytech: paytechConfigured(),
@@ -657,7 +672,7 @@ router.get('/settings', ah(async (_req, res) => {
   });
 }));
 
-router.put('/settings', ah(async (req, res) => res.json({ settings: await updateSettings(req.body || {}) })));
+router.put('/settings', ah(async (req, res) => { await updateSettings(req.body || {}); res.json({ settings: await adminSettings() }); }));
 
 router.get('/hours', ah(async (_req, res) => res.json({ hours: Object.values(await getOpeningHours()) })));
 router.put('/hours', ah(async (req, res) => res.json({ hours: Object.values(await saveOpeningHours(req.body?.hours)) })));

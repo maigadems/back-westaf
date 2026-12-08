@@ -6,11 +6,193 @@ import { config, paytechConfigured } from '../config/env.js';
 import { HttpError, badRequest } from '../lib/http.js';
 import { legacySlotsToRange, hoursBetween, rangeToLegacySlots } from '../lib/time.js';
 import { intlPhone } from '../lib/phone.js';
-import { confirmBalancePayment, confirmInitialPayment, getReservation } from './reservationService.js';
+import { confirmBalancePayment, confirmInitialPayment, getReservation, requestCashPayment } from './reservationService.js';
 import { logHistory } from './historyService.js';
 import * as notify from './notifier.js';
 import { issueAfterPayment } from './invoiceService.js';
-import { confirmMilestonePayment } from './orderService.js';
+import { confirmMilestonePayment, requestMilestoneCash } from './orderService.js';
+import { getSetting } from './settingsService.js';
+import { tooMany } from '../lib/rateLimit.js';
+
+// ---------------------------------------------------------------------------
+// Paiement Wave Business (lien marchand du studio). PayTech est désactivé.
+// Le lien Wave ne notifie pas le serveur : AUCUN paiement n'est considéré comme reçu
+// tant que le studio ne l'a pas constaté dans Wave Business et validé dans l'administration.
+//  - initial   : la réservation reste « en attente » (aucun créneau bloqué) jusqu'au clic
+//                « Paiement reçu » de l'administrateur (declareInitialPayment).
+//  - balance / milestone : le paiement passe « à valider » (même circuit que les espèces).
+// ---------------------------------------------------------------------------
+export const DEFAULT_WAVE_URL = 'https://pay.wave.com/m/M_sn_zCHJuLFd2WBm/c/sn/';
+
+export const waveUrl = async (amount) => {
+  const base = String((await getSetting('wave_payment_url')) || DEFAULT_WAVE_URL).trim();
+  return `${base}${base.includes('?') ? '&' : '?'}amount=${encodeURIComponent(amount)}`;
+};
+
+// --- Mode automatique : API Wave Checkout -----------------------------------------------------
+// Le site crée une session de paiement Wave au montant exact. La réservation n'est validée que
+// lorsque l'API Wave elle-même répond « succeeded » pour cette session (vérifiée côté serveur :
+// une simple notification ou un retour navigateur ne suffit jamais).
+// WAVE_API_BASE ne sert qu'aux tests automatiques (faux serveur Wave) ; en production : API officielle
+const WAVE_API = process.env.WAVE_API_BASE || 'https://api.wave.com/v1';
+const waveKey = () => getSetting('wave_api_key');
+export const waveAutoEnabled = async () => !!(await waveKey());
+
+const waveHeaders = async () => ({ Authorization: `Bearer ${await waveKey()}`, 'Content-Type': 'application/json' });
+
+const createWaveCheckout = async (reservation, kind, amount, milestone) => {
+  const ref = `${kind === 'initial' ? 'WRES' : kind === 'milestone' ? 'WETP' : 'WBAL'}_${reservation.id.slice(0, 8)}_${Date.now()}`;
+  await q("INSERT INTO payments (reservation_id, ref_command, kind, milestone_id, method, amount, status, provider_method) VALUES (?, ?, ?, ?, 'online', ?, 'pending', 'wave')", [
+    reservation.id, ref, kind, milestone?.id || null, amount
+  ]);
+  const ret = `${config.frontendUrl}/paiement/retour?ref=${encodeURIComponent(ref)}&r=${encodeURIComponent(reservation.id)}`;
+  try {
+    const { data } = await axios.post(`${WAVE_API}/checkout/sessions`, {
+      amount: String(amount),
+      currency: 'XOF',
+      client_reference: ref,
+      success_url: `${ret}&status=success`,
+      error_url: `${ret}&status=cancel`
+    }, { headers: await waveHeaders(), timeout: 15000 });
+    if (!data?.id || !data?.wave_launch_url) throw new Error(`Réponse Wave inattendue : ${JSON.stringify(data).slice(0, 300)}`);
+    await q('UPDATE payments SET provider_token = ? WHERE ref_command = ?', [data.id, ref]);
+    return { redirectUrl: data.wave_launch_url, ref };
+  } catch (e) {
+    await q("UPDATE payments SET status = 'failed' WHERE ref_command = ?", [ref]);
+    console.error('❌ Wave checkout:', e.response?.status, e.response?.data || e.message);
+    throw new HttpError(502, 'Impossible de créer le paiement Wave pour le moment. Réessayez dans quelques instants.');
+  }
+};
+
+// Validation d'un paiement confirmé par le prestataire (commun Wave / ancien PayTech)
+const completeProviderPayment = async (payment, paidAmount, providerMethod) => {
+  if (paidAmount < Number(payment.amount)) {
+    await q("UPDATE payments SET status = 'failed' WHERE id = ? AND status = 'pending'", [payment.id]);
+    await logHistory(payment.reservation_id, null, 'payment_conflict', { amount: paidAmount, expected: payment.amount, reason: 'Montant reçu inférieur au montant attendu' });
+    return { handled: 'amount_mismatch' };
+  }
+  const [upd] = await pool.query(
+    "UPDATE payments SET status = 'completed', completed_at = UTC_TIMESTAMP(), provider_method = ? WHERE id = ? AND status <> 'completed'",
+    [String(providerMethod || '').slice(0, 60) || null, payment.id]
+  );
+  if (!upd.affectedRows) return { handled: 'duplicate' };
+  const p = { ...payment, provider_method: providerMethod };
+  try {
+    if (payment.kind === 'initial') await confirmInitialPayment(payment.reservation_id, p);
+    else if (payment.kind === 'milestone') await confirmMilestonePayment(p);
+    else await confirmBalancePayment(payment.reservation_id, p);
+  } catch (e) {
+    await q("UPDATE payments SET status = 'pending', completed_at = NULL WHERE id = ?", [payment.id]).catch(() => {});
+    throw e;
+  }
+  return { handled: payment.kind };
+};
+
+// Interroge Wave pour un paiement en attente et le valide seulement si Wave confirme « succeeded »
+export const syncWavePayment = async (payment) => {
+  if (!payment?.provider_token || payment.status !== 'pending' || payment.provider_method !== 'wave') return { handled: 'skip' };
+  if (!(await waveKey())) return { handled: 'no_key' };
+  const { data: s } = await axios.get(`${WAVE_API}/checkout/sessions/${encodeURIComponent(payment.provider_token)}`, { headers: await waveHeaders(), timeout: 15000 });
+  if (s.client_reference && s.client_reference !== payment.ref_command) return { handled: 'ref_mismatch' };
+  if (s.payment_status === 'succeeded') {
+    if (String(s.currency || 'XOF') !== 'XOF') return { handled: 'currency_mismatch' };
+    return completeProviderPayment(payment, Number(s.amount), 'wave');
+  }
+  if (s.checkout_status === 'expired' || s.payment_status === 'cancelled') {
+    await q("UPDATE payments SET status = 'canceled' WHERE id = ? AND status = 'pending'", [payment.id]);
+    // Paiement abandonné : la réservation n'est pas validée
+    if (payment.kind === 'initial') {
+      await q("UPDATE reservations SET statut = 'expiree', hold_expires_at = NULL WHERE id = ? AND statut = 'en_attente'", [payment.reservation_id]);
+    }
+    return { handled: 'expired' };
+  }
+  return { handled: 'pending' };
+};
+
+// Vérifie les paiements Wave en attente d'une réservation (retour du client) ou de toutes (planificateur)
+export const syncPendingWave = async (reservationId = null) => {
+  if (!(await waveKey())) return 0;
+  // Une réservation consultée en boucle ne peut pas inonder l'API Wave (le planificateur passe chaque minute)
+  if (reservationId && tooMany(`wave-sync:${reservationId}`, 20, 10)) return 0;
+  const rows = await q(
+    `SELECT * FROM payments WHERE status = 'pending' AND provider_method = 'wave' AND provider_token IS NOT NULL
+       AND created_at > UTC_TIMESTAMP() - INTERVAL 2 DAY ${reservationId ? 'AND reservation_id = ?' : ''} ORDER BY created_at LIMIT 50`,
+    reservationId ? [reservationId] : []
+  );
+  let done = 0;
+  for (const p of rows) {
+    try { if (['initial', 'milestone', 'balance'].includes((await syncWavePayment(p)).handled)) done++; } catch (e) { console.error('❌ Sync Wave', p.ref_command, e.response?.status || e.message); }
+  }
+  return done;
+};
+
+// Webhook Wave : signature vérifiée si un secret est configuré, puis on ne croit que l'API Wave
+export const verifyWaveSignature = async (rawBody, header) => {
+  const secret = await getSetting('wave_webhook_secret');
+  if (!secret) return true; // sans secret, la confirmation repose uniquement sur l'appel à l'API Wave
+  const parts = Object.fromEntries(String(header || '').split(',').map((x) => x.trim().split('=')).filter((x) => x.length === 2).map(([k, v]) => [k, v]));
+  const sigs = String(header || '').split(',').map((x) => x.trim()).filter((x) => x.startsWith('v1=')).map((x) => x.slice(3));
+  if (!parts.t || !sigs.length || !rawBody) return false;
+  // Anti-rejeu : une notification de plus de 5 minutes est refusée
+  if (!/^\d+$/.test(parts.t) || Math.abs(Date.now() / 1000 - Number(parts.t)) > 300) return false;
+  const expected = crypto.createHmac('sha256', secret).update(parts.t + rawBody.toString('utf8')).digest('hex');
+  return sigs.some((s) => s.length === expected.length && crypto.timingSafeEqual(Buffer.from(s), Buffer.from(expected)));
+};
+
+export const handleWaveWebhook = async (body) => {
+  const ref = body?.data?.client_reference;
+  if (!ref) return { handled: 'ignored' };
+  const payment = await one('SELECT * FROM payments WHERE ref_command = ?', [ref]);
+  if (!payment) return { handled: 'unknown' };
+  return syncWavePayment(payment);
+};
+
+// ---------------------------------------------------------------------------
+// Orange Money : transfert vers le numéro de Jeuss (Charles Mbaye Diagne). Pas d'API :
+// rien n'est validé tant que le studio n'a pas constaté la réception (« Paiement reçu »).
+// ---------------------------------------------------------------------------
+export const DEFAULT_ORANGE_MONEY_NUMBER = '221778600482';
+const displayPhone = (p) => {
+  const d = String(p).replace(/\D/g, '');
+  const local = d.startsWith('221') ? d.slice(3) : d;
+  return local.length === 9 ? `+221 ${local.slice(0, 2)} ${local.slice(2, 5)} ${local.slice(5, 7)} ${local.slice(7)}` : `+${d}`;
+};
+// Volontairement indépendant du numéro WhatsApp des alertes : l'argent ne change de destination
+// que si l'on modifie explicitement ce réglage.
+export const orangeMoneyNumber = async () => displayPhone((await getSetting('orange_money_number')) || DEFAULT_ORANGE_MONEY_NUMBER);
+
+export const startOrangeMoneyPayment = async (reservation, kind, amount, { via = 'web' } = {}) => {
+  if (!Number.isInteger(amount) || amount <= 0) throw badRequest('Montant invalide');
+  const number = await orangeMoneyNumber();
+  let r = reservation;
+  if (kind === 'initial') await logHistory(reservation.id, null, 'orange_money_requested', { amount, via, number });
+  else if (kind === 'milestone') r = await requestMilestoneCash(reservation, `orange_money_${via}`);
+  else r = await requestCashPayment(reservation, `orange_money_${via}`);
+  await notify.orangeMoneyPending(r, amount, number, kind);
+  return { provider: 'orange_money', number, amount, auto: false, reference: reservation.id.slice(0, 8).toUpperCase() };
+};
+
+// Choix du moyen de paiement par le client : 'orange_money' ou Wave (par défaut)
+export const startPayment = (method, reservation, kind, amount, opts = {}) =>
+  method === 'orange_money' ? startOrangeMoneyPayment(reservation, kind, amount, opts) : startWavePayment(reservation, kind, amount, opts);
+
+export const startWavePayment = async (reservation, kind, amount, { via = 'web', milestone = null } = {}) => {
+  if (!Number.isInteger(amount) || amount <= 0) throw badRequest('Montant invalide');
+  if (await waveAutoEnabled()) {
+    const pay = await createWaveCheckout(reservation, kind, amount, milestone);
+    return { redirectUrl: pay.redirectUrl, amount, provider: 'wave', auto: true, reference: pay.ref };
+  }
+  // --- Mode secours : lien marchand statique, validation manuelle par le studio ---
+  if (kind === 'initial') {
+    await logHistory(reservation.id, null, 'wave_redirect', { amount, via });
+    await notify.wavePaymentPending(reservation, amount);
+  } else if (kind === 'milestone') {
+    await requestMilestoneCash(reservation, `wave_${via}`);
+  } else {
+    await requestCashPayment(reservation, `wave_${via}`);
+  }
+  return { redirectUrl: await waveUrl(amount), amount, provider: 'wave', auto: false, reference: reservation.id.slice(0, 8).toUpperCase() };
+};
 
 const headers = () => ({
   Accept: 'application/json',

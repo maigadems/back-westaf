@@ -3,11 +3,12 @@ import { one } from '../config/db.js';
 import { ah, badRequest, notFound } from '../lib/http.js';
 import { isValidDate, minutesUntil } from '../lib/time.js';
 import { requireClient } from '../middleware/auth.js';
+import { tooMany } from '../lib/rateLimit.js';
 import { getDaySlots, getDaysSummary } from '../services/availabilityService.js';
 import { getInt } from '../services/settingsService.js';
 import { getInvoice, listInvoices, sendInvoice } from '../services/invoiceService.js';
 import { invoiceFilename, renderInvoicePdf } from '../services/invoicePdf.js';
-import { startPaytechPayment } from '../services/paymentService.js';
+import { startPayment, syncPendingWave } from '../services/paymentService.js';
 import {
   abandonHold, assertOwner, createBooking, forClient, getReservation, listReservations, requestCashPayment, rescheduleReservation
 } from '../services/reservationService.js';
@@ -36,23 +37,30 @@ const withRules = async (r) => {
 };
 
 router.get('/reservations', ah(async (req, res) => {
-  const rows = await listReservations({ userId: req.user.id, includeHolds: false, statut: req.query.statut || undefined });
+  // Les réservations en attente de vérification du paiement sont visibles (pas les expirées)
+  const rows = (await listReservations({ userId: req.user.id, includeHolds: true, statut: req.query.statut || undefined }))
+    .filter((r) => r.statut !== 'expiree');
   res.json({ reservations: await Promise.all(rows.map(withRules)) });
 }));
 
 router.get('/reservations/:id', ah(async (req, res) => {
-  const r = assertOwner(await getReservation(req.params.id), req.user);
+  let r = assertOwner(await getReservation(req.params.id), req.user);
+  // Retour de Wave : on demande directement à Wave si le paiement est bien reçu
+  if (await syncPendingWave(r.id).catch((e) => { console.error('❌ Sync Wave:', e.message); return 0; })) r = await getReservation(r.id);
   res.json({ reservation: await withRules(r) });
 }));
 
-// Nouvelle réservation : redirection vers PayTech ; elle n'est validée (et le créneau attribué) qu'au paiement
+// Nouvelle réservation : paiement Wave ou Orange Money. Elle reste « en attente » (aucun créneau
+// bloqué) et n'est validée qu'une fois le paiement confirmé (API Wave ou constat du studio).
 router.post('/reservations', ah(async (req, res) => {
+  // Anti-abus : au plus 30 tentatives de réservation par compte et par heure
+  if (tooMany(`booking:${req.user.id}`, 30, 60)) throw badRequest('Trop de tentatives de réservation. Réessayez dans une heure ou contactez le studio.');
   const { reservation, amountNow } = await createBooking(req.user, req.body || {});
   try {
-    const pay = await startPaytechPayment(reservation, 'initial', amountNow);
-    res.status(201).json({ reservation: await withRules(reservation), amountNow, redirectUrl: pay.redirectUrl });
+    const pay = await startPayment(req.body?.payment_method, reservation, 'initial', amountNow, { via: 'espace_client' });
+    res.status(201).json({ reservation: await withRules(reservation), amountNow, ...pay });
   } catch (e) {
-    await abandonHold(reservation.id); // le créneau est immédiatement libéré
+    await abandonHold(reservation.id);
     throw e;
   }
 }));
@@ -68,12 +76,12 @@ router.post('/reservations/:id/pay-balance', ah(async (req, res) => {
   const m = await currentDueMilestone(r);
   if (m) {
     if (m.status !== 'demande') throw badRequest('Paiement en espèces déjà annoncé pour cette étape');
-    return res.json({ redirectUrl: (await startPaytechPayment(r, 'milestone', m.amount, m)).redirectUrl });
+    return res.json(await startPayment(req.body?.payment_method, r, 'milestone', m.amount, { via: 'espace_client', milestone: m }));
   }
   if ((await orderInfo(r))?.milestones.length) throw badRequest('Aucun paiement n’est demandé pour le moment');
   if (r.statut !== 'confirmee' || r.solde <= 0) throw badRequest('Aucun solde à régler');
-  const pay = await startPaytechPayment(r, 'balance', r.solde);
-  res.json({ redirectUrl: pay.redirectUrl });
+  if (r.payment_status === 'en_attente_validation') throw badRequest('Un paiement est déjà en cours de vérification par le studio');
+  res.json(await startPayment(req.body?.payment_method, r, 'balance', r.solde, { via: 'espace_client' }));
 }));
 
 router.post('/reservations/:id/pay-cash', ah(async (req, res) => {

@@ -5,7 +5,7 @@ import { ah, badRequest, notFound } from '../lib/http.js';
 import { minutesUntil } from '../lib/time.js';
 import { tooMany } from '../lib/rateLimit.js';
 import { getInt } from '../services/settingsService.js';
-import { startPaytechPayment } from '../services/paymentService.js';
+import { startPayment } from '../services/paymentService.js';
 import { getReservationByToken, recordPresence, requestCashPayment } from '../services/reservationService.js';
 import { currentDueMilestone, orderInfo, requestMilestoneCash } from '../services/orderService.js';
 import { getInvoiceByToken } from '../services/invoiceService.js';
@@ -73,12 +73,12 @@ router.post('/:token/pay-online', ah(async (req, res) => {
   const m = await currentDueMilestone(r);
   if (m) {
     if (m.status !== 'demande') throw badRequest('Paiement en espèces déjà annoncé pour cette étape');
-    return res.json({ redirectUrl: (await startPaytechPayment(r, 'milestone', m.amount, m)).redirectUrl });
+    return res.json(await startPayment(req.body?.payment_method, r, 'milestone', m.amount, { via: 'lien', milestone: m }));
   }
   if ((await orderInfo(r))?.milestones.length) throw badRequest('Aucun paiement n’est demandé pour le moment');
   if (r.statut !== 'confirmee' || r.solde <= 0) throw badRequest('Aucun montant restant à payer');
-  const pay = await startPaytechPayment(r, 'balance', r.solde);
-  res.json({ redirectUrl: pay.redirectUrl });
+  if (r.payment_status === 'en_attente_validation') throw badRequest('Un paiement est déjà en cours de vérification par le studio');
+  res.json(await startPayment(req.body?.payment_method, r, 'balance', r.solde, { via: 'lien' }));
 }));
 
 router.post('/:token/pay-cash', ah(async (req, res) => {

@@ -122,7 +122,15 @@ export const createBooking = async (user, input) => {
   const fullName = `${user.first_name} ${user.last_name}`.trim() || user.email;
   const id = crypto.randomUUID();
   const token = crypto.randomBytes(24).toString('hex');
-  const holdMinutes = await getInt('hold_minutes', 30);
+  const holdMinutes = await getInt('hold_minutes', 20);
+  // Anti-abus : chaque réservation non payée peut prévenir le studio (Orange Money, Wave sans API)
+  const [{ n: openUnpaid }] = await q(
+    "SELECT COUNT(*) AS n FROM reservations WHERE user_id = ? AND statut = 'en_attente' AND created_at > UTC_TIMESTAMP() - INTERVAL 1 DAY",
+    [user.id]
+  );
+  if (Number(openUnpaid) >= 5) {
+    throw badRequest('Vous avez déjà 5 réservations en attente de paiement. Finalisez-les ou attendez la vérification du studio.', { code: 'TOO_MANY_PENDING' });
+  }
 
   let start = null, end = null, hours = null, tracks = null, total;
   if (service.booking_mode === 'slot') {
@@ -337,6 +345,16 @@ export const confirmInitialPayment = async (reservationId, payment, { strict = f
     const [[r]] = await conn.query('SELECT * FROM reservations WHERE id = ? FOR UPDATE', [reservationId]);
     if (!r) return { status: 'missing' };
     if (r.statut === 'confirmee' || r.statut === 'terminee') return { status: 'already' };
+    // Argent reçu sur une réservation annulée (ex. refusée « paiement non reçu » puis payée en retard) :
+    // elle n'est jamais réactivée d'office ; le studio rembourse ou reprogramme.
+    if (r.statut === 'annulee') {
+      if (strict) return { status: 'strict_conflict' };
+      await conn.query("UPDATE reservations SET statut = 'a_traiter', montant_paye = montant_paye + ?, payment_status = ? WHERE id = ?", [
+        payment.amount, derivePaymentStatus(Number(r.montant_total), Number(r.montant_paye) + Number(payment.amount)), r.id
+      ]);
+      await logHistory(r.id, null, 'payment_conflict', { amount: payment.amount, reason: 'Paiement reçu sur une réservation annulée : rembourser ou reprogrammer' }, conn);
+      return { status: 'conflict' };
+    }
     // Le créneau n'est attribué qu'au moment où le paiement est confirmé : premier payé, premier servi.
     // L'index unique de slot_locks garantit qu'un seul paiement peut obtenir une heure donnée.
     if (r.start_at) {
@@ -523,6 +541,83 @@ export const cancelReservation = async (res, actor, reason = '') => {
   const updated = await getReservation(res.id);
   await notify.cancelled(updated, actor, reason);
   return updated;
+};
+
+// Le studio a vérifié dans Wave : l'argent n'est pas arrivé. La demande est close, le créneau
+// (s'il était retenu) est libéré et le client est prévenu. Rien n'est encaissé.
+export const declarePaymentNotReceived = async (res, actor) => {
+  if (!['en_attente', 'expiree'].includes(res.statut)) throw badRequest('Cette réservation n’attend pas de paiement');
+  const reason = 'Paiement non reçu';
+  await tx(async (conn) => {
+    // Atomique : si un paiement vient d'être confirmé entre-temps (API Wave), on n'annule rien
+    const [upd] = await conn.query(
+      `UPDATE reservations SET statut = 'annulee', session_status = 'annulee', hold_expires_at = NULL, cancelled_at = UTC_TIMESTAMP(), cancel_reason = ?
+       WHERE id = ? AND statut IN ('en_attente','expiree') AND montant_paye = 0`,
+      [reason, res.id]
+    );
+    if (!upd.affectedRows) throw conflict('Un paiement vient d’être enregistré pour cette réservation : rafraîchissez la page.');
+    await releaseSlots(conn, res.id);
+    await conn.query("UPDATE payments SET status = 'canceled' WHERE reservation_id = ? AND status IN ('pending','awaiting_validation')", [res.id]);
+    await logHistory(res.id, actor, 'payment_not_received', { reason }, conn);
+  });
+  const updated = await getReservation(res.id);
+  await notify.cancelled(updated, actor, reason);
+  return updated;
+};
+
+// Solde ou étape annoncé(e) (Orange Money, Wave sans API, espèces) mais NON reçu(e) : la demande est
+// refusée, la réservation reste telle quelle et le client peut repayer.
+export const rejectPendingPayment = async (res, actor) => {
+  const pending = await q("SELECT * FROM payments WHERE reservation_id = ? AND status = 'awaiting_validation'", [res.id]);
+  if (!pending.length) throw badRequest('Aucun paiement en attente de validation sur cette réservation');
+  const amount = pending.reduce((s, p) => s + Number(p.amount), 0);
+  await tx(async (conn) => {
+    await conn.query("UPDATE payments SET status = 'canceled' WHERE reservation_id = ? AND status = 'awaiting_validation'", [res.id]);
+    await conn.query("UPDATE order_milestones SET status = 'demande' WHERE reservation_id = ? AND status = 'en_attente_validation'", [res.id]);
+    await conn.query('UPDATE reservations SET payment_status = ? WHERE id = ?', [derivePaymentStatus(Number(res.montant_total), Number(res.montant_paye)), res.id]);
+    await logHistory(res.id, actor, 'payment_rejected', { amount, reason: 'Paiement non reçu' }, conn);
+  });
+  const updated = await getReservation(res.id);
+  await notify.paymentRejected(updated, amount);
+  return updated;
+};
+
+// File des paiements à vérifier par le studio (onglet « Validations »)
+export const listValidations = async () => {
+  const initial = await q(
+    `SELECT r.id, r.nom, r.telephone, r.statut, r.start_at, r.end_at, r.duree_heures, r.nombre_titres, r.montant_total, r.montant_paye,
+            r.created_at, COALESCE(s.name, r.type_service) AS service_name,
+            (SELECT h.action FROM reservation_history h WHERE h.reservation_id = r.id AND h.action IN ('wave_redirect','orange_money_requested')
+              ORDER BY h.id DESC LIMIT 1) AS last_method,
+            (SELECT m.amount FROM order_milestones m WHERE m.reservation_id = r.id AND m.position = 1) AS first_step
+     FROM reservations r LEFT JOIN services s ON s.id = r.service_id
+     WHERE r.statut IN ('en_attente','expiree') AND r.montant_total > 0
+       AND r.created_at > UTC_TIMESTAMP() - INTERVAL 7 DAY AND (r.start_at IS NULL OR r.start_at > ?)
+     ORDER BY r.created_at DESC LIMIT 200`,
+    [nowSql()]
+  );
+  const later = await q(
+    `SELECT p.id AS payment_id, p.kind, p.amount, p.created_at, p.ref_command, r.id, r.nom, r.telephone, r.statut, r.start_at, r.end_at,
+            r.nombre_titres, r.montant_total, r.montant_paye, COALESCE(s.name, r.type_service) AS service_name,
+            (SELECT h.details FROM reservation_history h WHERE h.reservation_id = r.id AND h.action IN ('cash_requested','milestone_cash_requested')
+              ORDER BY h.id DESC LIMIT 1) AS request_details
+     FROM payments p JOIN reservations r ON r.id = p.reservation_id LEFT JOIN services s ON s.id = r.service_id
+     WHERE p.status = 'awaiting_validation' ORDER BY p.created_at DESC LIMIT 200`
+  );
+  const methodOf = (txt) => (/orange_money/.test(String(txt || '')) ? 'orange_money' : /wave/.test(String(txt || '')) ? 'wave' : 'especes');
+  return [
+    ...initial.map((r) => ({
+      type: 'initial', reservation_id: r.id, nom: r.nom, telephone: r.telephone, service_name: r.service_name, statut: r.statut,
+      start_at: r.start_at, end_at: r.end_at, amount: Number(r.first_step) || Number(r.montant_total), montant_total: Number(r.montant_total),
+      method: r.last_method === 'orange_money_requested' ? 'orange_money' : r.last_method === 'wave_redirect' ? 'wave' : 'studio',
+      created_at: r.created_at
+    })),
+    ...later.map((p) => ({
+      type: p.kind === 'milestone' ? 'milestone' : 'balance', reservation_id: p.id, nom: p.nom, telephone: p.telephone, service_name: p.service_name,
+      statut: p.statut, start_at: p.start_at, end_at: p.end_at, amount: Number(p.amount), montant_total: Number(p.montant_total),
+      method: methodOf(p.request_details), created_at: p.created_at
+    }))
+  ].sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
 };
 
 export const assignEngineer = async (res, engineerId, actor) => {

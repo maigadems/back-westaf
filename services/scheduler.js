@@ -8,6 +8,7 @@ import { pool, q } from '../config/db.js';
 import { config } from '../config/env.js';
 import { getInt } from './settingsService.js';
 import { expireHolds, getReservation } from './reservationService.js';
+import { syncPendingWave } from './paymentService.js';
 import { logHistory } from './historyService.js';
 import * as notify from './notifier.js';
 
@@ -88,11 +89,13 @@ export const tick = async () => {
     const [[lock]] = await conn.query("SELECT GET_LOCK('westaf_scheduler', 0) AS ok");
     if (!lock.ok) return { skipped: true };
     try {
+      // Paiements Wave : validation automatique dès que l'API Wave confirme la réception
+      const wave = await syncPendingWave().catch((e) => { console.error('❌ Sync Wave:', e.message); return 0; });
       const expired = await expireHolds();
       const reminders = await runReminders();
       const links = await runPaymentLinks();
       await q('DELETE FROM password_resets WHERE expires_at < UTC_TIMESTAMP() - INTERVAL 7 DAY');
-      return { expired, reminders, links };
+      return { wave, expired, reminders, links };
     } finally {
       await conn.query("SELECT RELEASE_LOCK('westaf_scheduler')");
     }

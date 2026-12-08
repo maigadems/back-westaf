@@ -9,12 +9,32 @@ import { execFileSync } from 'child_process';
 import https from 'https';
 
 // --- Faux fournisseurs externes ---
-const sent = { paytech: [], whatsapp: [], push: [] };
+// PayTech est désactivé (compte compromis) : les paiements en ligne passent par l'API Wave Checkout.
+// sent.paytech garde son nom historique et contient les sessions Wave créées ({ ref_command, item_price }).
+const sent = { paytech: [], whatsapp: [], push: [], wave: [] };
+const waveSessions = new Map();
 const mock = express();
 mock.use(express.json());
 mock.post('/payment/request-payment', (req, res) => {
-  sent.paytech.push(req.body);
-  res.json({ success: 1, token: `tok_${sent.paytech.length}`, redirect_url: `https://paytech.test/pay/${req.body.ref_command}` });
+  sent.wave.push({ unexpected_paytech: true });
+  res.status(500).json({ success: 0 });
+});
+mock.post('/wave/v1/checkout/sessions', (req, res) => {
+  if (req.headers.authorization !== 'Bearer wave-test-key') return res.status(401).json({ code: 'unauthorized' });
+  const id = `cos-${waveSessions.size + 1}`;
+  const s = {
+    id, amount: req.body.amount, currency: req.body.currency, client_reference: req.body.client_reference,
+    success_url: req.body.success_url, error_url: req.body.error_url,
+    checkout_status: 'open', payment_status: 'processing', wave_launch_url: `https://pay.wave.test/c/${id}`
+  };
+  waveSessions.set(id, s);
+  sent.paytech.push({ ref_command: s.client_reference, item_price: Number(s.amount), currency: s.currency, session_id: id, success_url: s.success_url });
+  res.json(s);
+});
+mock.get('/wave/v1/checkout/sessions/:id', (req, res) => {
+  if (req.headers.authorization !== 'Bearer wave-test-key') return res.status(401).json({ code: 'unauthorized' });
+  const s = waveSessions.get(req.params.id);
+  return s ? res.json(s) : res.status(404).json({ code: 'not-found' });
 });
 mock.post('/:version/:phoneId/messages', (req, res) => {
   sent.whatsapp.push(req.body);
@@ -38,6 +58,7 @@ const mockServer = await new Promise((r) => { const s = mock.listen(0, () => r(s
 const mockUrl = `http://127.0.0.1:${mockServer.address().port}`;
 
 process.env.PAYTECH_BASE_URL = mockUrl;
+process.env.WAVE_API_BASE = `${mockUrl}/wave/v1`;
 process.env.WHATSAPP_API_BASE = mockUrl;
 process.env.WHATSAPP_TOKEN = 'wa-token';
 process.env.WHATSAPP_PHONE_NUMBER_ID = '123456';
@@ -56,7 +77,7 @@ before(async () => {
   base = `http://127.0.0.1:${server.address().port}`;
   // Mode manuel par défaut en production ; les tests vérifient aussi l'envoi automatique, réactivable
   const { updateSettings } = await import('../services/settingsService.js');
-  await updateSettings({ whatsapp_auto: '1' });
+  await updateSettings({ whatsapp_auto: '1', wave_api_key: 'wave-test-key' }); // validation Wave automatique
 });
 after(async () => {
   server?.close();
@@ -81,10 +102,14 @@ const login = async (email, password) => {
   return r.data.token;
 };
 
-const ipn = (payment, type = 'sale_complete') => {
-  const key = process.env.PAYTECH_API_KEY, secret = process.env.PAYTECH_API_SECRET;
-  const hmac = crypto.createHmac('sha256', secret).update(`${payment.item_price}|${payment.ref_command}|${key}`).digest('hex');
-  return api('POST', '/ipn', { body: { type_event: type, ref_command: payment.ref_command, item_price: payment.item_price, payment_method: 'Wave', hmac_compute: hmac } });
+// Le client paie (ou abandonne) chez Wave, puis Wave prévient le site par webhook.
+// Le serveur ne croit pas le webhook : il redemande l'état de la session à l'API Wave.
+const ipn = (payment, type = 'sale_complete', { paidAmount } = {}) => {
+  const s = [...waveSessions.values()].find((x) => x.client_reference === payment.ref_command);
+  assert.ok(s, `session Wave introuvable pour ${payment.ref_command}`);
+  if (type === 'sale_complete') Object.assign(s, { checkout_status: 'complete', payment_status: 'succeeded', amount: String(paidAmount ?? s.amount) });
+  if (type === 'sale_canceled') Object.assign(s, { checkout_status: 'expired', payment_status: 'cancelled' });
+  return api('POST', '/webhooks/wave', { body: { type: 'checkout.session.completed', data: { id: s.id, client_reference: s.client_reference } } });
 };
 
 const futureDay = (days) => {
@@ -207,16 +232,19 @@ test('disponibilités publiques', async () => {
   assert.ok(!slots.data.slots.some((x) => x.start === `${state.day} 23:00:00`), 'une session de 2 h ne peut pas commencer à 23 h');
 });
 
-test('réservation + paiement PayTech + notifications WhatsApp', async () => {
+test('réservation + paiement Wave + notifications WhatsApp', async () => {
   const before = sent.whatsapp.length;
   const r = await api('POST', '/client/reservations', { token: state.client, body: { service_id: state.studio.id, start: `${state.day} 10:00`, hours: 2, payment_option: 'deposit', message: 'Enregistrement voix' } });
   assert.equal(r.status, 201, JSON.stringify(r.data));
   assert.equal(r.data.amountNow, 30000, 'acompte 50 %');
-  assert.match(r.data.redirectUrl, /^https:\/\/paytech\.test\//);
+  assert.equal(r.data.provider, 'wave');
+  assert.match(r.data.redirectUrl, /^https:\/\/pay\.wave\.test\//);
   state.resId = r.data.reservation.id;
   const pay = sent.paytech.at(-1);
-  assert.equal(pay.item_price, 30000);
-  assert.equal(pay.ipn_url, 'https://api.test/ipn');
+  assert.equal(pay.item_price, 30000, 'le montant exact est demandé à Wave');
+  assert.equal(pay.currency, 'XOF');
+  assert.match(pay.success_url, /^https:\/\/site\.test\/paiement\/retour\?/);
+  assert.ok(!sent.wave.some((x) => x.unexpected_paytech), 'PayTech n’est plus jamais appelé');
 
   // Rien n'est bloqué tant que le paiement n'est pas confirmé : un autre client peut encore tenter sa chance
   const [noLock] = await pool.query('SELECT COUNT(*) AS n FROM slot_locks WHERE reservation_id = ?', [state.resId]);
@@ -226,14 +254,19 @@ test('réservation + paiement PayTech + notifications WhatsApp', async () => {
   const other = await api('POST', '/client/reservations', { token: state.legacyToken, body: { service_id: state.studio.id, start: `${state.day} 11:00`, hours: 1 } });
   assert.equal(other.status, 201, JSON.stringify(other.data));
 
-  // IPN non authentique refusée
-  const fake = await api('POST', '/ipn', { body: { type_event: 'sale_complete', ref_command: pay.ref_command, item_price: 30000, hmac_compute: 'abc' } });
-  assert.equal(fake.status, 403);
+  // Faux webhook alors que Wave n'a rien encaissé : rien n'est validé
+  const fake = await api('POST', '/webhooks/wave', { body: { type: 'checkout.session.completed', data: { client_reference: pay.ref_command } } });
+  assert.equal(fake.status, 200);
+  const [[notPaid]] = await pool.query('SELECT statut, montant_paye FROM reservations WHERE id = ?', [state.resId]);
+  assert.equal(notPaid.statut, 'en_attente', 'pas de validation sans paiement confirmé par Wave');
+  assert.equal(Number(notPaid.montant_paye), 0);
+  // Ancienne adresse PayTech : désactivée
+  assert.equal((await api('POST', '/ipn', { body: { type_event: 'sale_complete', ref_command: pay.ref_command, item_price: 30000 } })).status, 410);
 
   const ok = await ipn(pay);
   assert.equal(ok.status, 200);
   const again = await ipn(pay);
-  assert.equal(again.status, 200, 'IPN rejouée sans effet');
+  assert.equal(again.status, 200, 'webhook rejoué sans effet');
   const [[res]] = await pool.query('SELECT statut, payment_status, montant_paye, session_status FROM reservations WHERE id = ?', [state.resId]);
   assert.deepEqual(res, { statut: 'confirmee', payment_status: 'acompte', montant_paye: 30000, session_status: 'planifiee' });
   // Le premier payé obtient l'heure : la tentative non payée de l'autre client est close
@@ -294,7 +327,7 @@ test('dates passées : jamais proposées ni réservables', async () => {
   const r = await api('POST', '/client/reservations', { token: state.client, body: { service_id: svc.id, start: `${yesterday} 10:00`, hours: 1 } });
   assert.equal(r.status, 400);
 
-  // Paiement abandonné chez PayTech : réservation immédiatement non validée
+  // Paiement abandonné chez Wave : réservation immédiatement non validée
   const b = await api('POST', '/client/reservations', { token: state.client, body: { service_id: svc.id, start: `${futureDay(11)} 10:00`, hours: 1, payment_option: 'full' } });
   assert.equal(b.status, 201, JSON.stringify(b.data));
   await ipn(sent.paytech.at(-1), 'sale_canceled');
@@ -615,24 +648,73 @@ test('factures : téléchargement PDF (client, admin) et contrôle d’accès', 
   assert.equal((await get(`/admin/invoices/${inv.id}/pdf`, state.client)).status, 403);
 });
 
-test('PayTech en mode test : demande en mode réel, confirmation de test jamais comptée comme payée', async () => {
+test('sécurité paiement : PayTech désactivé, montant Wave inférieur refusé', async () => {
   const day = futureDay(13);
   const svc = (await api('GET', '/public/services')).data.services.find((s) => s.slug === 'enregistrement-studio');
   const r = await api('POST', '/client/reservations', { token: state.client, body: { service_id: svc.id, start: `${day} 10:00`, hours: 1, payment_option: 'full' } });
   assert.equal(r.status, 201, JSON.stringify(r.data));
   const req = sent.paytech[sent.paytech.length - 1];
-  assert.equal(req.env, 'prod', 'le prélèvement demandé est réel');
-  assert.equal(req.item_price, r.data.amountNow, 'le vrai montant est envoyé');
+  assert.equal(req.item_price, r.data.amountNow, 'le vrai montant est demandé');
+
+  // IPN PayTech correctement signée (clés volées) : ignorée
   const key = process.env.PAYTECH_API_KEY, secret = process.env.PAYTECH_API_SECRET;
   const hmac = crypto.createHmac('sha256', secret).update(`${req.item_price}|${req.ref_command}|${key}`).digest('hex');
-  const res = await api('POST', '/ipn', { body: { type_event: 'sale_complete', env: 'test', ref_command: req.ref_command, item_price: req.item_price, payment_method: 'Wave', hmac_compute: hmac } });
-  assert.equal(res.status, 200);
+  const res = await api('POST', '/ipn', { body: { type_event: 'sale_complete', ref_command: req.ref_command, item_price: req.item_price, payment_method: 'Wave', hmac_compute: hmac } });
+  assert.equal(res.status, 410);
+
+  // Wave a encaissé moins que prévu : rien n'est validé
+  await ipn(req, 'sale_complete', { paidAmount: req.item_price - 1000 });
   const [[p]] = await pool.query('SELECT status FROM payments WHERE ref_command = ?', [req.ref_command]);
-  assert.equal(p.status, 'failed', 'paiement test non comptabilisé');
+  assert.equal(p.status, 'failed', 'paiement incomplet non comptabilisé');
   const [[row]] = await pool.query('SELECT montant_paye, statut FROM reservations WHERE id = ?', [r.data.reservation.id]);
   assert.equal(Number(row.montant_paye), 0, 'rien n’est marqué payé');
   assert.notEqual(row.statut, 'confirmee');
-  await api('POST', `/client/reservations/${r.data.reservation.id}/cancel`, { token: state.client });
+});
+
+test('Orange Money et onglet Validations : approuver valide, refuser n’encaisse rien', async () => {
+  const svc = (await api('GET', '/public/services')).data.services.find((s) => s.slug === 'enregistrement-studio');
+  const before = sent.whatsapp.length;
+  // 1. Réservation payée par Orange Money : en attente, rien de bloqué
+  const a = await api('POST', '/client/reservations', { token: state.client, body: { service_id: svc.id, start: `${futureDay(16)} 10:00`, hours: 1, payment_option: 'full', payment_method: 'orange_money' } });
+  assert.equal(a.status, 201, JSON.stringify(a.data));
+  assert.equal(a.data.provider, 'orange_money');
+  assert.equal(a.data.number, '+221 77 860 04 82', 'numéro de Jeuss');
+  assert.equal(a.data.amount, a.data.amountNow);
+  assert.ok(!a.data.redirectUrl);
+  const [[adminNum]] = await pool.query("SELECT svalue FROM settings WHERE skey = 'whatsapp_admin_number'");
+  assert.ok(sent.whatsapp.slice(before).some((m) => m.to === adminNum.svalue && /Orange Money/.test(JSON.stringify(m))), 'Jeuss prévenu');
+  const [[lockA]] = await pool.query('SELECT COUNT(*) AS n FROM slot_locks WHERE reservation_id = ?', [a.data.reservation.id]);
+  assert.equal(Number(lockA.n), 0, 'aucun créneau bloqué sans paiement vérifié');
+  const mine = await api('GET', '/client/reservations', { token: state.client });
+  assert.ok(mine.data.reservations.some((x) => x.id === a.data.reservation.id && x.statut === 'en_attente'), 'visible dans l’espace client');
+
+  // 2. Une seconde réservation, payée « nulle part »
+  const b = await api('POST', '/client/reservations', { token: state.client, body: { service_id: svc.id, start: `${futureDay(16)} 14:00`, hours: 1, payment_option: 'full', payment_method: 'orange_money' } });
+  assert.equal(b.status, 201, JSON.stringify(b.data));
+
+  // 3. Onglet Validations : les deux y figurent, avec le moyen de paiement
+  const v = await api('GET', '/admin/validations', { token: state.admin });
+  assert.equal(v.status, 200);
+  const itemA = v.data.items.find((x) => x.reservation_id === a.data.reservation.id);
+  assert.ok(itemA && itemA.method === 'orange_money' && itemA.type === 'initial', JSON.stringify(itemA));
+  assert.ok(v.data.items.some((x) => x.reservation_id === b.data.reservation.id));
+  assert.equal((await api('GET', '/admin/validations', { token: state.client })).status, 403);
+
+  // 4. Approuver : le système valide et bloque le créneau
+  const ok = await api('POST', `/admin/reservations/${a.data.reservation.id}/declare-payment`, { token: state.admin, body: { amount: a.data.amountNow } });
+  assert.equal(ok.status, 200, JSON.stringify(ok.data));
+  assert.equal(ok.data.reservation.statut, 'confirmee');
+  const [[lockA2]] = await pool.query('SELECT COUNT(*) AS n FROM slot_locks WHERE reservation_id = ?', [a.data.reservation.id]);
+  assert.equal(Number(lockA2.n), 1);
+
+  // 5. Refuser : réservation close, rien d'encaissé, client prévenu
+  const no = await api('POST', `/admin/reservations/${b.data.reservation.id}/payment-not-received`, { token: state.admin });
+  assert.equal(no.status, 200, JSON.stringify(no.data));
+  assert.equal(no.data.reservation.statut, 'annulee');
+  assert.equal(Number(no.data.reservation.montant_paye), 0);
+  assert.equal((await api('POST', `/admin/reservations/${b.data.reservation.id}/declare-payment`, { token: state.admin })).status, 400, 'plus validable une fois refusée');
+  const after = (await api('GET', '/admin/validations', { token: state.admin })).data.items;
+  assert.ok(!after.some((x) => [a.data.reservation.id, b.data.reservation.id].includes(x.reservation_id)), 'retirées de la file');
 });
 
 test('session de plusieurs heures : créneaux, blocage complet, facture', async () => {

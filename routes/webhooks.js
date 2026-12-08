@@ -4,17 +4,28 @@ import { config } from '../config/env.js';
 import { ah } from '../lib/http.js';
 import { safeEqual } from '../lib/password.js';
 import { intlPhone } from '../lib/phone.js';
-import { handleIpn, verifyIpn } from '../services/paymentService.js';
+import { handleIpn, handleWaveWebhook, verifyIpn, verifyWaveSignature } from '../services/paymentService.js';
 import { parseWebhook, recordInbound, recordStatus, verifyWebhookSignature } from '../services/whatsappService.js';
 import { getReservationByToken, recordPresence, requestCashPayment } from '../services/reservationService.js';
 import { notifyStaff } from '../services/notificationService.js';
 import { replyText } from '../services/notifier.js';
 import { tick } from '../services/scheduler.js';
+import { tooMany } from '../lib/rateLimit.js';
 
 const router = Router();
 
 // ------------------------------------------------------------------ PayTech IPN
-router.post('/ipn', ah(async (req, res) => {
+// DÉSACTIVÉ : compte PayTech compromis. Une notification de paiement (même signée avec les
+// clés volées) ne doit plus jamais pouvoir valider une réservation. Les paiements passent par Wave
+// et sont validés à la main par le studio.
+router.post('/ipn', (req, res) => {
+  console.error('⛔ IPN PayTech reçue et ignorée (PayTech désactivé)', req.body?.ref_command, req.body?.type_event);
+  res.status(410).json({ success: 0, message: 'PayTech désactivé' });
+});
+
+// Ancien traitement conservé pour référence, plus monté sur aucune route.
+// eslint-disable-next-line no-unused-vars
+const legacyPaytechIpn = ah(async (req, res) => {
   const b = req.body || {};
   if (!verifyIpn(b)) {
     console.error('❌ IPN non authentique', b.ref_command);
@@ -23,6 +34,19 @@ router.post('/ipn', ah(async (req, res) => {
   const result = await handleIpn(b);
   console.log('📩 IPN', b.ref_command, b.type_event, result);
   res.status(200).json({ success: 1, message: 'IPN traité avec succès' });
+});
+
+// ------------------------------------------------------------------ Wave Checkout
+// Wave prévient ici qu'un paiement a abouti. On ne valide qu'après avoir interrogé l'API Wave.
+router.post('/webhooks/wave', ah(async (req, res) => {
+  if (tooMany(`wave-webhook:${req.ip}`, 300, 10)) return res.sendStatus(429);
+  if (!(await verifyWaveSignature(req.rawBody, req.headers['wave-signature']))) {
+    console.error('❌ Webhook Wave : signature invalide');
+    return res.sendStatus(401);
+  }
+  const result = await handleWaveWebhook(req.body || {});
+  console.log('📩 Wave', req.body?.type, req.body?.data?.client_reference, result);
+  res.sendStatus(200);
 }));
 
 // ------------------------------------------------------------------ WhatsApp Cloud API
