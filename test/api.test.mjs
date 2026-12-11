@@ -783,6 +783,34 @@ test('lien Wave direct : « J’ai payé » ne valide rien, Jeuss vérifie puis 
   }
 });
 
+test('location du studio : 50 000 FCFA / heure, réservation de créneaux sur le même calendrier', async () => {
+  const services = (await api('GET', '/public/services')).data.services;
+  const rent = services.find((s) => s.slug === 'location-studio');
+  assert.ok(rent, 'service visible sur le site');
+  assert.equal(rent.booking_mode, 'slot');
+  assert.equal(rent.price, 50000);
+  assert.equal(rent.price_unit, 'heure');
+  const rec = services.find((s) => s.slug === 'enregistrement-studio');
+  assert.equal(rec.price, 30000, 'enregistrement inchangé');
+
+  const day = futureDay(22);
+  const r = await api('POST', '/client/reservations', { token: state.client, body: { service_id: rent.id, start: `${day} 10:00`, hours: 3, payment_option: 'full' } });
+  assert.equal(r.status, 201, JSON.stringify(r.data));
+  assert.equal(r.data.amountNow, 150000, '3 h × 50 000 FCFA');
+  assert.equal(r.data.reservation.montant_total, 150000);
+
+  // Validé par le studio : la salle est occupée, ces heures ne sont plus proposées pour l'enregistrement
+  const ok = await api('POST', `/admin/reservations/${r.data.reservation.id}/declare-payment`, { token: state.admin, body: { amount: 150000 } });
+  assert.equal(ok.status, 200, JSON.stringify(ok.data));
+  assert.equal(ok.data.reservation.statut, 'confirmee');
+  const slots = (await api('GET', `/public/availability/slots?service_id=${rec.id}&hours=1&date=${day}`)).data.slots;
+  for (const h of ['10:00', '11:00', '12:00']) {
+    const sl = slots.find((x) => x.start === `${day} ${h}:00`);
+    assert.ok(!sl || !sl.available, `${h} occupé par la location`);
+  }
+  assert.ok(slots.find((x) => x.start === `${day} 13:00:00`)?.available, '13:00 reste libre');
+});
+
 test('session de plusieurs heures : créneaux, blocage complet, facture', async () => {
   const day = futureDay(11);
   const svc = (await api('GET', '/public/services')).data.services.find((s) => s.slug === 'enregistrement-studio');
