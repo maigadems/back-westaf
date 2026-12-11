@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { one } from '../config/db.js';
 import { ah, badRequest, notFound } from '../lib/http.js';
-import { isValidDate, minutesUntil } from '../lib/time.js';
+import { fromSql, isValidDate, minutesUntil, nowSql } from '../lib/time.js';
 import { requireClient } from '../middleware/auth.js';
 import { tooMany } from '../lib/rateLimit.js';
 import { getDaySlots, getDaysSummary } from '../services/availabilityService.js';
@@ -24,10 +24,12 @@ const withRules = async (r) => {
     !['en_cours', 'terminee', 'absent'].includes(r.session_status) && minutesUntil(r.start_at) >= limit;
   out.reschedule_limit_minutes = limit;
   out.can_pay_balance = r.statut === 'confirmee' && r.solde > 0 && r.payment_status !== 'en_attente_validation';
-  // Paiement Wave en attente (lien direct) : le client peut rouvrir le lien ou confirmer « J'ai payé »
-  const pendingWave = await one("SELECT kind FROM payments WHERE reservation_id = ? AND provider_method = 'wave' AND status = 'pending' AND provider_token IS NULL LIMIT 1", [r.id]);
-  out.can_confirm_payment = !!pendingWave && !['annulee', 'expiree'].includes(r.statut);
-  out.can_resume_payment = out.can_confirm_payment && r.statut === 'en_attente';
+  // Paiement Wave par lien direct : le client signale « J'ai payé », Jeuss vérifie puis valide
+  const pendingWave = await one("SELECT kind FROM payments WHERE reservation_id = ? AND provider_method = 'wave' AND status = 'pending' AND provider_token IS NULL ORDER BY created_at DESC LIMIT 1", [r.id]);
+  out.payment_declared = !!(await one("SELECT id FROM payments WHERE reservation_id = ? AND status = 'awaiting_validation' LIMIT 1", [r.id]));
+  out.can_confirm_payment = !!pendingWave && !out.payment_declared &&
+    (pendingWave.kind === 'initial' ? ['en_attente', 'expiree'].includes(r.statut) : ['confirmee', 'terminee'].includes(r.statut));
+  out.can_resume_payment = !!pendingWave && !out.payment_declared && r.statut === 'en_attente';
   out.invoice_id = (await one('SELECT id FROM invoices WHERE reservation_id = ?', [r.id]))?.id ?? null;
   // Commande (mixage, mastering) : on ne règle que l'étape demandée par le studio
   const order = await orderInfo(r);
@@ -40,9 +42,10 @@ const withRules = async (r) => {
 };
 
 router.get('/reservations', ah(async (req, res) => {
-  // Les réservations en attente de vérification du paiement sont visibles (pas les expirées)
+  // Réservations en attente visibles ; une expirée reste visible 24 h (« J'ai payé » encore possible)
+  const dayAgo = Date.now() - 86400000;
   const rows = (await listReservations({ userId: req.user.id, includeHolds: true, statut: req.query.statut || undefined }))
-    .filter((r) => r.statut !== 'expiree');
+    .filter((r) => r.statut !== 'expiree' || (fromSql(r.created_at).getTime() > dayAgo && (!r.start_at || r.start_at > nowSql())));
   res.json({ reservations: await Promise.all(rows.map(withRules)) });
 }));
 
@@ -68,12 +71,11 @@ router.post('/reservations', ah(async (req, res) => {
   }
 }));
 
-// « J'ai payé » : le client confirme son paiement Wave (lien direct, sans justificatif), à tout moment
+// « J'ai payé » : le client signale son paiement Wave ; Jeuss le vérifie puis valide ou refuse
 router.post('/reservations/:id/confirm-payment', ah(async (req, res) => {
-  assertOwner(await getReservation(req.params.id), req.user);
+  const r = assertOwner(await getReservation(req.params.id), req.user);
   if (tooMany(`confirm-pay:${req.user.id}`, 20, 60)) throw badRequest('Trop de tentatives. Réessayez plus tard.');
-  await declareWavePaid(req.params.id);
-  res.json({ reservation: await withRules(await getReservation(req.params.id)) });
+  res.json({ reservation: await withRules(await declareWavePaid(r, { via: 'espace_client' })) });
 }));
 
 // Ouvre de nouveau le lien Wave d'une réservation en attente (le créneau reste réservé)

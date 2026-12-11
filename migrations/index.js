@@ -15,8 +15,9 @@ import m011 from './011_app_secrets.js';
 import m012 from './012_staff_accounts.js';
 import m013 from './013_fix_super_admin_email.js';
 import m014 from './014_hold_20_minutes.js';
+import m015 from './015_unpaid_no_slot_lock.js';
 
-const MIGRATIONS = [m001, m002, m003, m004, m005, m006, m007, m008, m009, m010, m011, m012, m013, m014];
+const MIGRATIONS = [m001, m002, m003, m004, m005, m006, m007, m008, m009, m010, m011, m012, m013, m014, m015];
 
 export const helpers = (conn) => ({
   columnExists: async (table, column) => {

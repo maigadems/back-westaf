@@ -109,13 +109,13 @@ export const cashRequested = safe(async (r) => {
   await waAdmin(r, 'admin_cash_request', title, body, `admin_cash:${r.id}:${r.start_at}`);
 });
 
-// Nouvelle réservation : le client a été envoyé vers le lien Wave du studio. Rien n'est validé
-// tant que le studio n'a pas constaté la réception dans Wave Business (bouton « Paiement reçu »).
-export const wavePaymentPending = safe(async (r, amount) => {
-  const title = 'Paiement Wave à vérifier';
-  const body = adminDetails(r, [`Montant attendu sur Wave : ${fcfa(amount)}`, 'Vérifiez la réception dans Wave Business, puis cliquez « Paiement reçu » dans l’administration']);
+// Le client indique avoir payé par le lien Wave (« J'ai payé »). Rien n'est validé tant que le
+// studio n'a pas constaté la réception dans Wave Business (onglet Validations).
+export const wavePaymentPending = safe(async (r, amount, kind = 'initial') => {
+  const title = 'Paiement Wave signalé — à vérifier';
+  const body = adminDetails(r, [`Le client indique avoir payé ${fcfa(amount)} sur Wave`, 'Vérifiez la réception dans Wave Business, puis validez ou refusez dans l’onglet « Validations »']);
   await notifyStaff({ type: 'wave_pending', title: `${title} — ${r.nom}`, body, reservationId: r.id, financial: true });
-  await waAdmin(r, 'admin_wave_pending', title, body, `admin_wave:${r.id}`);
+  await waAdmin(r, 'admin_wave_pending', title, body, `admin_wave:${r.id}:${kind}:${Date.now()}`);
 });
 
 // Paiement annoncé mais non reçu (refusé par le studio) : le client est prévenu et peut repayer

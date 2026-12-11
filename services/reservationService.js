@@ -123,7 +123,6 @@ export const createBooking = async (user, input) => {
   const id = crypto.randomUUID();
   const token = crypto.randomBytes(24).toString('hex');
   const holdMinutes = await getInt('hold_minutes', 20);
-  const wavePaid = process.env.WAVE_FORCE_AUTO !== '1'; // mode lien direct : créneau gardé jusqu'à « J'ai payé »
   // Anti-abus : chaque réservation non payée peut prévenir le studio (Wave sans API)
   const [{ n: openUnpaid }] = await q(
     "SELECT COUNT(*) AS n FROM reservations WHERE user_id = ? AND statut = 'en_attente' AND created_at > UTC_TIMESTAMP() - INTERVAL 1 DAY",
@@ -165,11 +164,10 @@ export const createBooking = async (user, input) => {
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'non_paye', 'en_attente', 'planifiee', ?, ?, ?, ?)`,
       [id, user.id, service.id, fullName, user.email || '', phone, message, start ? start.slice(0, 10) : todayStr(), start, end,
         start ? JSON.stringify(rangeToLegacySlots(start, end)) : null, hours, total, deposit ? 'partiel' : 'total',
-        LEGACY_TYPES[service.slug] || service.slug, tracks, token, wavePaid ? null : addMinutes(new Date(), holdMinutes)]
+        LEGACY_TYPES[service.slug] || service.slug, tracks, token, addMinutes(new Date(), holdMinutes)]
     );
-    // Lien Wave direct (aucun retour vers l'app) : le créneau est bloqué dès la création, sans expiration.
-    // Le client confirme lui-même avec « J'ai payé » depuis son espace (voir declareWavePaid).
-    if (wavePaid && start) await lockSlots(conn, id, start, end);
+    // Aucun créneau n'est bloqué tant que le paiement n'est pas confirmé (API Wave ou validation de
+    // Jeuss après « J'ai payé ») : le premier paiement validé obtient l'heure (voir confirmInitialPayment).
     if (addon) await conn.query('UPDATE reservations SET addon_service_id = ?, addon_unit_price = ? WHERE id = ?', [addon.id, addon.price, id]);
     if (plan) amountNow = await insertMilestones(conn, id, total, plan);
     await logHistory(id, user, 'created', { to: start, service: service.name, amountNow }, conn);
@@ -265,18 +263,22 @@ export const declareInitialPayment = async (res, actor, amountRaw) => {
     if (res.start_at <= nowSql()) throw badRequest('Ce créneau est passé : créez une nouvelle réservation');
     await assertSlotAvailable(res.start_at, res.duree_heures || 1, { excludeReservationId: res.id, ignoreLeadTime: true, ignoreWindow: true });
   }
-  const ref = `CASH_${res.id.slice(0, 8)}_${Date.now()}`;
+  // Paiement Wave signalé par le client (« J'ai payé ») : enregistré comme Wave, vérifié par le studio
+  const declared = await one("SELECT id FROM payments WHERE reservation_id = ? AND kind = 'initial' AND provider_method = 'wave' AND status = 'awaiting_validation' LIMIT 1", [res.id]);
+  const ref = `${declared ? 'WAVE' : 'CASH'}_${res.id.slice(0, 8)}_${Date.now()}`;
   await q(
-    `INSERT INTO payments (reservation_id, ref_command, kind, method, amount, status, validated_by, completed_at)
-     VALUES (?, ?, 'initial', 'cash', ?, 'completed', ?, UTC_TIMESTAMP())`,
-    [res.id, ref, amount, actor.id]
+    `INSERT INTO payments (reservation_id, ref_command, kind, method, amount, status, validated_by, completed_at, provider_method)
+     VALUES (?, ?, 'initial', ?, ?, 'completed', ?, UTC_TIMESTAMP(), ?)`,
+    [res.id, ref, declared ? 'online' : 'cash', amount, actor.id, declared ? 'wave' : null]
   );
   if (amount < res.montant_total) await q("UPDATE reservations SET type_paiement = 'partiel' WHERE id = ?", [res.id]);
-  const out = await confirmInitialPayment(res.id, { amount, provider_method: 'cash' }, { strict: true });
+  const out = await confirmInitialPayment(res.id, { amount, provider_method: declared ? 'wave' : 'cash' }, { strict: true });
   if (out.status === 'strict_conflict') {
     await q("UPDATE payments SET status = 'canceled' WHERE ref_command = ?", [ref]);
     throw conflict('Ce créneau vient d’être payé par un autre client. Choisissez un autre horaire.', { code: 'SLOT_TAKEN' });
   }
+  // Le paiement Wave signalé / en attente est remplacé par le paiement validé ci-dessus
+  await q("UPDATE payments SET status = 'canceled' WHERE reservation_id = ? AND kind = 'initial' AND status IN ('pending','awaiting_validation')", [res.id]);
   return out.reservation;
 };
 
@@ -436,7 +438,7 @@ export const confirmBalancePayment = async (reservationId, payment) => {
   return res;
 };
 
-export const requestCashPayment = async (res, via = 'web') => {
+export const requestCashPayment = async (res, via = 'web', { silent = false } = {}) => {
   if (res.statut !== 'confirmee') throw badRequest('Cette réservation n’est pas active');
   if (res.payment_status === 'paye') throw badRequest('Cette réservation est déjà réglée');
   if (res.payment_status === 'en_attente_validation') return getReservation(res.id);
@@ -449,7 +451,7 @@ export const requestCashPayment = async (res, via = 'web') => {
     await logHistory(res.id, null, 'cash_requested', { amount: res.solde, via }, conn);
   });
   const updated = await getReservation(res.id);
-  await notify.cashRequested(updated);
+  if (!silent) await notify.cashRequested(updated);
   return updated;
 };
 
@@ -591,7 +593,8 @@ export const listValidations = async () => {
             r.created_at, COALESCE(s.name, r.type_service) AS service_name,
             (SELECT h.action FROM reservation_history h WHERE h.reservation_id = r.id AND h.action = 'wave_redirect'
               ORDER BY h.id DESC LIMIT 1) AS last_method,
-            (SELECT m.amount FROM order_milestones m WHERE m.reservation_id = r.id AND m.position = 1) AS first_step
+            (SELECT m.amount FROM order_milestones m WHERE m.reservation_id = r.id AND m.position = 1) AS first_step,
+            (SELECT p.amount FROM payments p WHERE p.reservation_id = r.id AND p.kind = 'initial' AND p.status = 'awaiting_validation' ORDER BY p.id DESC LIMIT 1) AS declared_amount
      FROM reservations r LEFT JOIN services s ON s.id = r.service_id
      WHERE r.statut IN ('en_attente','expiree') AND r.montant_total > 0
        AND r.created_at > UTC_TIMESTAMP() - INTERVAL 7 DAY AND (r.start_at IS NULL OR r.start_at > ?)
@@ -604,20 +607,21 @@ export const listValidations = async () => {
             (SELECT h.details FROM reservation_history h WHERE h.reservation_id = r.id AND h.action IN ('cash_requested','milestone_cash_requested')
               ORDER BY h.id DESC LIMIT 1) AS request_details
      FROM payments p JOIN reservations r ON r.id = p.reservation_id LEFT JOIN services s ON s.id = r.service_id
-     WHERE p.status = 'awaiting_validation' ORDER BY p.created_at DESC LIMIT 200`
+     WHERE p.status = 'awaiting_validation' AND p.kind <> 'initial' ORDER BY p.created_at DESC LIMIT 200`
   );
   const methodOf = (txt) => (/wave/.test(String(txt || '')) ? 'wave' : 'especes');
   return [
     ...initial.map((r) => ({
       type: 'initial', reservation_id: r.id, nom: r.nom, telephone: r.telephone, service_name: r.service_name, statut: r.statut,
-      start_at: r.start_at, end_at: r.end_at, amount: Number(r.first_step) || Number(r.montant_total), montant_total: Number(r.montant_total),
+      start_at: r.start_at, end_at: r.end_at, amount: Number(r.declared_amount) || Number(r.first_step) || Number(r.montant_total), montant_total: Number(r.montant_total),
+      declared: r.declared_amount != null,
       method: r.last_method === 'wave_redirect' ? 'wave' : 'studio',
       created_at: r.created_at
     })),
     ...later.map((p) => ({
       type: p.kind === 'milestone' ? 'milestone' : 'balance', reservation_id: p.id, nom: p.nom, telephone: p.telephone, service_name: p.service_name,
       statut: p.statut, start_at: p.start_at, end_at: p.end_at, amount: Number(p.amount), montant_total: Number(p.montant_total),
-      method: methodOf(p.request_details), created_at: p.created_at
+      method: methodOf(p.request_details), declared: /wave_declared/.test(String(p.request_details || '')), created_at: p.created_at
     }))
   ].sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
 };

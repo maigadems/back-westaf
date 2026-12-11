@@ -149,7 +149,7 @@ export const confirmMilestonePayment = async (payment) => {
 };
 
 // Le client choisit de régler l'étape en espèces → Jeuss valide la réception
-export const requestMilestoneCash = async (res, via = 'web') => {
+export const requestMilestoneCash = async (res, via = 'web', { silent = false } = {}) => {
   const m = await currentDueMilestone(res);
   if (!m) throw badRequest('Aucun paiement n’est demandé pour le moment');
   if (m.status === 'en_attente_validation') return getReservation(res.id);
@@ -163,7 +163,7 @@ export const requestMilestoneCash = async (res, via = 'web') => {
     await logHistory(res.id, null, 'cash_requested', { step: m.label, amount: m.amount, via }, conn);
   });
   const updated = await getReservation(res.id);
-  await notify.milestoneCashRequested(updated, m);
+  if (!silent) await notify.milestoneCashRequested(updated, m);
   return updated;
 };
 

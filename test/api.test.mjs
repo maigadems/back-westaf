@@ -716,6 +716,73 @@ test('Orange Money retiré (Wave seul) et onglet Validations : approuver valide,
   assert.ok(!after.some((x) => [a.data.reservation.id, b.data.reservation.id].includes(x.reservation_id)), 'retirées de la file');
 });
 
+test('lien Wave direct : « J’ai payé » ne valide rien, Jeuss vérifie puis valide ou refuse', async () => {
+  const prev = process.env.WAVE_FORCE_AUTO;
+  process.env.WAVE_FORCE_AUTO = '0';
+  try {
+    const svc = (await api('GET', '/public/services')).data.services.find((s) => s.slug === 'enregistrement-studio');
+    const book = (hour) => api('POST', '/client/reservations', { token: state.client, body: { service_id: svc.id, start: `${futureDay(19)} ${hour}`, hours: 1, payment_option: 'full' } });
+    const locks = async (id) => Number((await pool.query('SELECT COUNT(*) AS n FROM slot_locks WHERE reservation_id = ?', [id]))[0][0].n);
+
+    // 1. Réservation : lien Wave, aucun créneau bloqué, délai de 20 minutes
+    const a = await book('10:00');
+    assert.equal(a.status, 201, JSON.stringify(a.data));
+    assert.equal(a.data.auto, false);
+    assert.match(a.data.redirectUrl, /^https:\/\/pay\.wave\.com\//);
+    const id = a.data.reservation.id;
+    assert.equal(await locks(id), 0, 'aucun créneau bloqué sans paiement vérifié');
+    const [[h]] = await pool.query('SELECT hold_expires_at FROM reservations WHERE id = ?', [id]);
+    assert.ok(h.hold_expires_at, 'expiration automatique si rien n’est payé');
+    let mine = (await api('GET', `/client/reservations/${id}`, { token: state.client })).data.reservation;
+    assert.equal(mine.can_confirm_payment, true);
+    assert.equal(mine.payment_declared, false);
+
+    // 2. « J'ai payé » : rien n'est validé, Jeuss est prévenu
+    const before = sent.whatsapp.length;
+    const c = await api('POST', `/client/reservations/${id}/confirm-payment`, { token: state.client });
+    assert.equal(c.status, 200, JSON.stringify(c.data));
+    assert.equal(c.data.reservation.statut, 'en_attente', 'pas confirmée par le client');
+    assert.equal(Number(c.data.reservation.montant_paye), 0);
+    assert.equal(c.data.reservation.payment_declared, true);
+    assert.equal(c.data.reservation.can_confirm_payment, false);
+    assert.equal(await locks(id), 0);
+    assert.ok(sent.whatsapp.slice(before).some((m) => /indique avoir payé/.test(JSON.stringify(m))), 'Jeuss prévenu');
+    assert.equal((await api('POST', `/client/reservations/${id}/confirm-payment`, { token: state.client })).status, 400, 'signalé une seule fois');
+    const [[pc]] = await pool.query("SELECT COUNT(*) AS n FROM payments WHERE reservation_id = ? AND status = 'completed'", [id]);
+    assert.equal(Number(pc.n), 0, 'aucun paiement encaissé');
+
+    // 3. Onglet Validations : la réservation y figure, marquée « signalée payée »
+    const item = (await api('GET', '/admin/validations', { token: state.admin })).data.items.find((x) => x.reservation_id === id);
+    assert.ok(item && item.type === 'initial' && item.declared === true && item.method === 'wave', JSON.stringify(item));
+
+    // 4. Jeuss valide : réservation confirmée, créneau bloqué, paiement enregistré comme Wave
+    const ok = await api('POST', `/admin/reservations/${id}/declare-payment`, { token: state.admin, body: { amount: a.data.amount } });
+    assert.equal(ok.status, 200, JSON.stringify(ok.data));
+    assert.equal(ok.data.reservation.statut, 'confirmee');
+    assert.equal(await locks(id), 1);
+    const [pays] = await pool.query('SELECT status, provider_method FROM payments WHERE reservation_id = ?', [id]);
+    assert.ok(pays.some((p) => p.status === 'completed' && p.provider_method === 'wave'), JSON.stringify(pays));
+    assert.ok(!pays.some((p) => ['pending', 'awaiting_validation'].includes(p.status)), 'plus rien en attente');
+    assert.ok(!(await api('GET', '/admin/validations', { token: state.admin })).data.items.some((x) => x.reservation_id === id));
+
+    // 5. Faux « J'ai payé » : Jeuss refuse, rien n'est encaissé, le créneau reste libre
+    const b = await book('14:00');
+    assert.equal((await api('POST', `/client/reservations/${b.data.reservation.id}/confirm-payment`, { token: state.client })).status, 200);
+    const no = await api('POST', `/admin/reservations/${b.data.reservation.id}/payment-not-received`, { token: state.admin });
+    assert.equal(no.status, 200, JSON.stringify(no.data));
+    assert.equal(no.data.reservation.statut, 'annulee');
+    assert.equal(Number(no.data.reservation.montant_paye), 0);
+    assert.equal(await locks(b.data.reservation.id), 0);
+
+    // 6. Le client ne peut pas signaler un paiement sur la réservation d'un autre
+    const other = await book('16:00');
+    assert.notEqual((await api('POST', `/client/reservations/${other.data.reservation.id}/confirm-payment`, { token: state.admin })).status, 200);
+    await api('POST', `/admin/reservations/${other.data.reservation.id}/payment-not-received`, { token: state.admin });
+  } finally {
+    if (prev === undefined) delete process.env.WAVE_FORCE_AUTO; else process.env.WAVE_FORCE_AUTO = prev;
+  }
+});
+
 test('session de plusieurs heures : créneaux, blocage complet, facture', async () => {
   const day = futureDay(11);
   const svc = (await api('GET', '/public/services')).data.services.find((s) => s.slug === 'enregistrement-studio');

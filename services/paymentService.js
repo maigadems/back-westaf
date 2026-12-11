@@ -6,11 +6,13 @@ import { config, paytechConfigured } from '../config/env.js';
 import { HttpError, badRequest } from '../lib/http.js';
 import { legacySlotsToRange, hoursBetween, rangeToLegacySlots } from '../lib/time.js';
 import { intlPhone } from '../lib/phone.js';
-import { confirmBalancePayment, confirmInitialPayment, getReservation } from './reservationService.js';
+import { confirmBalancePayment, confirmInitialPayment, getReservation, requestCashPayment } from './reservationService.js';
+import { assertSlotAvailable } from './availabilityService.js';
+import { fromSql, nowSql } from '../lib/time.js';
 import { logHistory } from './historyService.js';
 import * as notify from './notifier.js';
 import { issueAfterPayment } from './invoiceService.js';
-import { confirmMilestonePayment } from './orderService.js';
+import { confirmMilestonePayment, requestMilestoneCash } from './orderService.js';
 import { getSetting } from './settingsService.js';
 import { tooMany } from '../lib/rateLimit.js';
 
@@ -158,28 +160,48 @@ export const startWavePayment = async (reservation, kind, amount, { via = 'web',
     return { redirectUrl: pay.redirectUrl, amount, provider: 'wave', auto: true, reference: pay.ref };
   }
   // --- Lien marchand statique : Wave ne renvoie rien à l'app. Un paiement « en attente » est créé ;
-  // le client le confirme lui-même avec « J'ai payé » (declareWavePaid), sans justificatif. ---
+  // le client signale « J'ai payé » (declareWavePaid) et Jeuss vérifie dans Wave Business avant de valider. ---
   const ref = `WLNK_${reservation.id.slice(0, 8)}_${Date.now()}`;
   await q("DELETE FROM payments WHERE reservation_id = ? AND kind = ? AND provider_method = 'wave' AND status = 'pending' AND provider_token IS NULL", [reservation.id, kind]);
   await q("INSERT INTO payments (reservation_id, ref_command, kind, milestone_id, method, amount, status, provider_method) VALUES (?, ?, ?, ?, 'online', ?, 'pending', 'wave')", [
     reservation.id, ref, kind, milestone?.id || null, amount
   ]);
   await logHistory(reservation.id, null, 'wave_redirect', { amount, via, kind });
-  if (kind === 'initial') await notify.wavePaymentPending(reservation, amount);
   return { redirectUrl: await waveUrl(amount), amount, provider: 'wave', auto: false, reference: reservation.id.slice(0, 8).toUpperCase() };
 };
 
-// « J'ai payé » : le client déclare son paiement Wave (lien direct, aucune preuve demandée).
-// Le paiement le plus récent en attente est validé ; la mention « wave_declared » le distingue d'un paiement vérifié.
-export const declareWavePaid = async (reservationId) => {
+// « J'ai payé » : le client SIGNALE son paiement Wave (lien direct, Wave ne confirme rien au site).
+// Rien n'est validé ici : le paiement passe « à vérifier » dans l'onglet Validations et Jeuss
+// l'approuve (le système confirme et bloque le créneau) ou le refuse après contrôle dans Wave Business.
+export const declareWavePaid = async (reservation, { via = 'espace_client' } = {}) => {
+  const r = reservation;
   const payment = await one(
     "SELECT * FROM payments WHERE reservation_id = ? AND provider_method = 'wave' AND status = 'pending' AND provider_token IS NULL ORDER BY created_at DESC LIMIT 1",
-    [reservationId]
+    [r.id]
   );
   if (!payment) throw badRequest('Aucun paiement Wave en attente pour cette réservation');
-  const out = await completeProviderPayment(payment, Number(payment.amount), 'wave_declared');
-  await logHistory(reservationId, null, 'payment_declared', { amount: Number(payment.amount), kind: payment.kind });
-  return out;
+  const amount = Number(payment.amount);
+  if (payment.kind === 'initial') {
+    if (!['en_attente', 'expiree'].includes(r.statut)) throw badRequest('Cette réservation n’attend pas de paiement');
+    if (r.statut === 'expiree' && Date.now() - fromSql(r.created_at).getTime() > 86400000) throw badRequest('Réservation expirée : faites une nouvelle réservation ou contactez le studio.');
+    if (r.start_at) {
+      if (r.start_at <= nowSql()) throw badRequest('Ce créneau est passé : faites une nouvelle réservation');
+      await assertSlotAvailable(r.start_at, r.duree_heures || 1, { excludeReservationId: r.id, ignoreLeadTime: true, ignoreWindow: true });
+    }
+    const [upd] = await pool.query("UPDATE payments SET status = 'awaiting_validation' WHERE id = ? AND status = 'pending'", [payment.id]);
+    if (!upd.affectedRows) throw badRequest('Paiement déjà signalé');
+    // En attente de vérification : plus d'expiration automatique, Jeuss tranche (créneau toujours non bloqué)
+    await q("UPDATE reservations SET statut = 'en_attente', hold_expires_at = NULL WHERE id = ? AND statut IN ('en_attente','expiree')", [r.id]);
+  } else {
+    // Solde / étape : même circuit que les espèces (Validations), marqué Wave
+    await q("UPDATE payments SET status = 'canceled' WHERE id = ? AND status = 'pending'", [payment.id]);
+    if (payment.kind === 'milestone') await requestMilestoneCash(r, `wave_declared_${via}`, { silent: true });
+    else await requestCashPayment(r, `wave_declared_${via}`, { silent: true });
+  }
+  await logHistory(r.id, null, 'payment_declared', { amount, kind: payment.kind, via });
+  const updated = await getReservation(r.id);
+  await notify.wavePaymentPending(updated, amount, payment.kind);
+  return updated;
 };
 
 const headers = () => ({
