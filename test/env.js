@@ -13,6 +13,7 @@ Object.assign(process.env, {
   FRONTEND_URL: 'https://site.test',
   PUBLIC_API_URL: 'https://api.test',
   SCHEDULER_ENABLED: 'false',
+  WAVE_FORCE_AUTO: '1', // les tests couvrent le mode Wave API (faux serveur) ; la production utilise le lien direct
   UPLOAD_DIR: 'test/.uploads',
   PAYTECH_API_KEY: process.env.PAYTECH_API_KEY ?? 'test-key',
   PAYTECH_API_SECRET: process.env.PAYTECH_API_SECRET ?? 'test-secret',
