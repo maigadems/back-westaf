@@ -6,11 +6,11 @@ import { config, paytechConfigured } from '../config/env.js';
 import { HttpError, badRequest } from '../lib/http.js';
 import { legacySlotsToRange, hoursBetween, rangeToLegacySlots } from '../lib/time.js';
 import { intlPhone } from '../lib/phone.js';
-import { confirmBalancePayment, confirmInitialPayment, getReservation, requestCashPayment } from './reservationService.js';
+import { confirmBalancePayment, confirmInitialPayment, getReservation } from './reservationService.js';
 import { logHistory } from './historyService.js';
 import * as notify from './notifier.js';
 import { issueAfterPayment } from './invoiceService.js';
-import { confirmMilestonePayment, requestMilestoneCash } from './orderService.js';
+import { confirmMilestonePayment } from './orderService.js';
 import { getSetting } from './settingsService.js';
 import { tooMany } from '../lib/rateLimit.js';
 
@@ -157,16 +157,29 @@ export const startWavePayment = async (reservation, kind, amount, { via = 'web',
     const pay = await createWaveCheckout(reservation, kind, amount, milestone);
     return { redirectUrl: pay.redirectUrl, amount, provider: 'wave', auto: true, reference: pay.ref };
   }
-  // --- Mode secours : lien marchand statique, validation manuelle par le studio ---
-  if (kind === 'initial') {
-    await logHistory(reservation.id, null, 'wave_redirect', { amount, via });
-    await notify.wavePaymentPending(reservation, amount);
-  } else if (kind === 'milestone') {
-    await requestMilestoneCash(reservation, `wave_${via}`);
-  } else {
-    await requestCashPayment(reservation, `wave_${via}`);
-  }
+  // --- Lien marchand statique : Wave ne renvoie rien à l'app. Un paiement « en attente » est créé ;
+  // le client le confirme lui-même avec « J'ai payé » (declareWavePaid), sans justificatif. ---
+  const ref = `WLNK_${reservation.id.slice(0, 8)}_${Date.now()}`;
+  await q("DELETE FROM payments WHERE reservation_id = ? AND kind = ? AND provider_method = 'wave' AND status = 'pending' AND provider_token IS NULL", [reservation.id, kind]);
+  await q("INSERT INTO payments (reservation_id, ref_command, kind, milestone_id, method, amount, status, provider_method) VALUES (?, ?, ?, ?, 'online', ?, 'pending', 'wave')", [
+    reservation.id, ref, kind, milestone?.id || null, amount
+  ]);
+  await logHistory(reservation.id, null, 'wave_redirect', { amount, via, kind });
+  if (kind === 'initial') await notify.wavePaymentPending(reservation, amount);
   return { redirectUrl: await waveUrl(amount), amount, provider: 'wave', auto: false, reference: reservation.id.slice(0, 8).toUpperCase() };
+};
+
+// « J'ai payé » : le client déclare son paiement Wave (lien direct, aucune preuve demandée).
+// Le paiement le plus récent en attente est validé ; la mention « wave_declared » le distingue d'un paiement vérifié.
+export const declareWavePaid = async (reservationId) => {
+  const payment = await one(
+    "SELECT * FROM payments WHERE reservation_id = ? AND provider_method = 'wave' AND status = 'pending' AND provider_token IS NULL ORDER BY created_at DESC LIMIT 1",
+    [reservationId]
+  );
+  if (!payment) throw badRequest('Aucun paiement Wave en attente pour cette réservation');
+  const out = await completeProviderPayment(payment, Number(payment.amount), 'wave_declared');
+  await logHistory(reservationId, null, 'payment_declared', { amount: Number(payment.amount), kind: payment.kind });
+  return out;
 };
 
 const headers = () => ({

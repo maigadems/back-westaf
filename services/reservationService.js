@@ -123,6 +123,7 @@ export const createBooking = async (user, input) => {
   const id = crypto.randomUUID();
   const token = crypto.randomBytes(24).toString('hex');
   const holdMinutes = await getInt('hold_minutes', 20);
+  const wavePaid = process.env.WAVE_FORCE_AUTO !== '1'; // mode lien direct : créneau gardé jusqu'à « J'ai payé »
   // Anti-abus : chaque réservation non payée peut prévenir le studio (Wave sans API)
   const [{ n: openUnpaid }] = await q(
     "SELECT COUNT(*) AS n FROM reservations WHERE user_id = ? AND statut = 'en_attente' AND created_at > UTC_TIMESTAMP() - INTERVAL 1 DAY",
@@ -164,10 +165,11 @@ export const createBooking = async (user, input) => {
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'non_paye', 'en_attente', 'planifiee', ?, ?, ?, ?)`,
       [id, user.id, service.id, fullName, user.email || '', phone, message, start ? start.slice(0, 10) : todayStr(), start, end,
         start ? JSON.stringify(rangeToLegacySlots(start, end)) : null, hours, total, deposit ? 'partiel' : 'total',
-        LEGACY_TYPES[service.slug] || service.slug, tracks, token, addMinutes(new Date(), holdMinutes)]
+        LEGACY_TYPES[service.slug] || service.slug, tracks, token, wavePaid ? null : addMinutes(new Date(), holdMinutes)]
     );
-    // Aucun créneau n'est bloqué tant que le paiement (acompte ou total) n'est pas confirmé :
-    // le premier client dont le paiement est validé obtient l'heure (voir confirmInitialPayment).
+    // Lien Wave direct (aucun retour vers l'app) : le créneau est bloqué dès la création, sans expiration.
+    // Le client confirme lui-même avec « J'ai payé » depuis son espace (voir declareWavePaid).
+    if (wavePaid && start) await lockSlots(conn, id, start, end);
     if (addon) await conn.query('UPDATE reservations SET addon_service_id = ?, addon_unit_price = ? WHERE id = ?', [addon.id, addon.price, id]);
     if (plan) amountNow = await insertMilestones(conn, id, total, plan);
     await logHistory(id, user, 'created', { to: start, service: service.name, amountNow }, conn);
