@@ -152,7 +152,8 @@ export const startPayment = (_method, reservation, kind, amount, opts = {}) => s
 
 export const startWavePayment = async (reservation, kind, amount, { via = 'web', milestone = null } = {}) => {
   if (!Number.isInteger(amount) || amount <= 0) throw badRequest('Montant invalide');
-  if (await waveAutoEnabled()) {
+  // Lien de paiement direct forcé (pas d'API Wave Checkout) ; mettre WAVE_FORCE_AUTO=1 pour réactiver l'API
+  if (process.env.WAVE_FORCE_AUTO === '1' && (await waveAutoEnabled())) {
     const pay = await createWaveCheckout(reservation, kind, amount, milestone);
     return { redirectUrl: pay.redirectUrl, amount, provider: 'wave', auto: true, reference: pay.ref };
   }
@@ -182,7 +183,8 @@ const ipnUrl = () => config.paytech.ipnUrl || (config.publicApiUrl ? `${config.p
  * kind : 'initial' (acompte / total) ou 'balance' (solde avant session).
  */
 export const startPaytechPayment = async (reservation, kind, amount, milestone = null) => {
-  if (!paytechConfigured()) throw new HttpError(503, 'Le paiement en ligne est momentanément indisponible. Contactez le studio.');
+  // PayTech débranché (service en panne) : cette fonction ne doit plus être appelée
+  if (process.env.PAYTECH_ENABLED !== '1' || !paytechConfigured()) throw new HttpError(503, 'Le paiement en ligne est momentanément indisponible. Contactez le studio.');
   if (!Number.isInteger(amount) || amount <= 0) throw badRequest('Montant invalide');
   const ref = `${kind === 'initial' ? 'RES' : kind === 'milestone' ? 'ETP' : 'BAL'}_${reservation.id.slice(0, 8)}_${Date.now()}`;
   await q("INSERT INTO payments (reservation_id, ref_command, kind, milestone_id, method, amount, status) VALUES (?, ?, ?, ?, 'online', ?, 'pending')", [
